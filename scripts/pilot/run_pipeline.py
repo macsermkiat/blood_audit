@@ -32,7 +32,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
-from bba.attribution import load_reqno_to_doctor
+from bba.attribution import load_reqno_to_doctor, load_reqno_to_unit
 from bba.audit_orders import AuditOrdersConfig, build_audit_orders
 from bba.cohort_detector import (
     find_chemo_med,
@@ -243,6 +243,7 @@ REPORT_FIELDNAMES = [
     "prior_event_cutoff_local",
     "linked_order_emrtype",
     "linked_order_bdlevelemr",
+    "linked_order_rfrlct",
     "evidence_anchor_reason",
     "evidence_anchor_datetime_local",
     "reanchor_gap_hours",
@@ -1169,6 +1170,7 @@ def _event_columns(
     event: AuditEvent,
     cutoff: AuditEvent | None,
     doctors: Mapping[str, str],
+    units: Mapping[str, str],
     emergency: Mapping[str, tuple[str, str]],
 ) -> dict[str, Any]:
     """Plan 4.2 event columns, listed field by field: AuditEvent.order holds HN."""
@@ -1204,6 +1206,7 @@ def _event_columns(
         ),
         "linked_order_emrtype": emrtype,
         "linked_order_bdlevelemr": bdlevelemr,
+        "linked_order_rfrlct": units.get(event.linked_reqno, ""),
     }
 
 
@@ -1284,6 +1287,7 @@ def main() -> None:
     if not BDVST_CSV.exists():
         sys.exit(f"BDVST export with DCTREQ not found: {BDVST_CSV} (BBA_BDVST_CSV)")
     doctors = load_reqno_to_doctor(BDVST_CSV)
+    units = load_reqno_to_unit(BDVST_CSV)
     icd9 = _read_csv("ICD9CM.csv")
     icd9_dict = _icd9_dict_from_rows(icd9)
 
@@ -1397,7 +1401,7 @@ def main() -> None:
         declared_use = _declared_use_label_for_classifier(
             event.linked_usetype if event.declared_use_applies else None
         )
-        event_cols = _event_columns(event, cutoff, doctors, emergency)
+        event_cols = _event_columns(event, cutoff, doctors, units, emergency)
         trans_rows = rows_for_admission(
             bdvsttrans_by_reqno.get(order.reqno, []), order.an
         )

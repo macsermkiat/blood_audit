@@ -34,6 +34,7 @@ from bba.attribution.order_doctor_map import (
     attributed_department,
     attributed_doctor,
     load_reqno_to_doctor,
+    load_reqno_to_unit,
 )
 from bba.attribution.outputs import (
     RANKING_CSV_COLUMNS,
@@ -104,6 +105,7 @@ __all__ = [
     "load_dct_registry",
     "load_order_labs",
     "load_reqno_to_doctor",
+    "load_reqno_to_unit",
     "make_physician_resolver",
     "make_ward_resolver",
     "needs_review_verdict_projector",

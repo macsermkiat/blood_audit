@@ -65,6 +65,7 @@ class Bundle:
     related: list[str] = field(default_factory=list)
     related_dt: list[str] = field(default_factory=list)
     doctors: dict[str, str] = field(default_factory=dict)
+    requesting_units: dict[str, str] = field(default_factory=dict)
     pending: bool = True
 
     def __post_init__(self) -> None:
@@ -86,6 +87,7 @@ class Bundle:
         unitamt: str = "1",
         doctor: str = "D1",
         emrtype: str = "",
+        requesting_unit: str = "",
         audited: bool = True,
     ) -> None:
         row = ",".join(
@@ -99,6 +101,7 @@ class Bundle:
         self.related.append(row)
         self.related_dt.append(f"{dt},{emrtype},{'1' if emrtype else ''}")
         self.doctors[reqno] = doctor
+        self.requesting_units[reqno] = requesting_unit
         if audited:
             self.rows.setdefault("_BDVST", []).append(row)
             self.rows.setdefault("_BDVSTDT", []).append(dt)
@@ -176,7 +179,11 @@ class Bundle:
         )
         doctors = root / "BDVST_doctors.csv"
         doctors.write_text(
-            "REQNO,DCTREQ\n" + "".join(f"{q},{d}\n" for q, d in self.doctors.items())
+            "REQNO,DCTREQ,BDRFRLCT\n"
+            + "".join(
+                f"{q},{d},{self.requesting_units.get(q, '')}\n"
+                for q, d in self.doctors.items()
+            )
         )
         return doctors
 

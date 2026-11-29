@@ -44,6 +44,7 @@ EXPECTED_BASE_FIELDNAMES = [
     "prior_event_cutoff_local",
     "linked_order_emrtype",
     "linked_order_bdlevelemr",
+    "linked_order_rfrlct",
     "evidence_anchor_reason",
     "evidence_anchor_datetime_local",
     "reanchor_gap_hours",

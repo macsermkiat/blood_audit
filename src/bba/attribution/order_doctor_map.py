@@ -1,4 +1,5 @@
-"""Loader for the order → ordering-doctor mapping (``BDVST.DCTREQ``).
+"""Loaders for the order → ordering-doctor mapping (``BDVST.DCTREQ``) and
+the order → requesting-unit mapping (``BDVST.BDRFRLCT``).
 
 The ordering doctor lives on the BDVST order header as ``DCTREQ``
 (filled on ~99.8% of orders; the separate ``DCT`` column in the same
@@ -22,7 +23,26 @@ from bba.attribution.models import (
 )
 
 
-_REQUIRED_COLUMNS: tuple[str, ...] = ("REQNO", "DCTREQ")
+def _load_reqno_column(path: Path, column: str, what: str) -> Mapping[str, str]:
+    """``REQNO`` → ``column``; blanks omitted, conflicting duplicates fail loud."""
+    mapping: dict[str, str] = {}
+    with path.open(newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        require_columns(reader.fieldnames, ("REQNO", column), path)
+        for row in reader:
+            reqno = (row["REQNO"] or "").strip()
+            value = (row[column] or "").strip()
+            if not reqno or not value:
+                continue
+            existing = mapping.get(reqno)
+            if existing is not None and existing != value:
+                raise ValueError(
+                    f"{path} maps REQNO {reqno!r} to two different {what}s "
+                    f"({existing!r} and {value!r}); REQNO must be unique — "
+                    "refusing to attribute on a corrupted export"
+                )
+            mapping[reqno] = value
+    return mapping
 
 
 def load_reqno_to_doctor(path: Path) -> Mapping[str, str]:
@@ -35,24 +55,19 @@ def load_reqno_to_doctor(path: Path) -> Mapping[str, str]:
     *different* doctor fails loud (the 2025 export is verified unique,
     so a conflict means a corrupted or concatenated input).
     """
-    mapping: dict[str, str] = {}
-    with path.open(newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        require_columns(reader.fieldnames, _REQUIRED_COLUMNS, path)
-        for row in reader:
-            reqno = (row["REQNO"] or "").strip()
-            dctreq = (row["DCTREQ"] or "").strip()
-            if not reqno or not dctreq:
-                continue
-            existing = mapping.get(reqno)
-            if existing is not None and existing != dctreq:
-                raise ValueError(
-                    f"{path} maps REQNO {reqno!r} to two different doctors "
-                    f"({existing!r} and {dctreq!r}); REQNO must be unique — "
-                    "refusing to attribute on a corrupted export"
-                )
-            mapping[reqno] = dctreq
-    return mapping
+    return _load_reqno_column(path, "DCTREQ", "doctor")
+
+
+def load_reqno_to_unit(path: Path) -> Mapping[str, str]:
+    """Read a BDVST-shaped CSV into a ``REQNO`` → ``BDRFRLCT`` mapping.
+
+    ``BDRFRLCT`` is the requesting unit (location code) of the order. It
+    lets a ranking reader see where a credited order came from, e.g. an
+    anaesthesia resident ordering from an ICU rather than an operating
+    room. The export carries no location-name table, so this is the raw
+    code. Same blank and duplicate rules as :func:`load_reqno_to_doctor`.
+    """
+    return _load_reqno_column(path, "BDRFRLCT", "requesting unit")
 
 
 def attributed_doctor(event: EventVerdict, reqno_to_doctor: Mapping[str, str]) -> str:
