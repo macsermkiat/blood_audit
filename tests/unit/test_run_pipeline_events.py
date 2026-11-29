@@ -117,6 +117,25 @@ def test_case_21_gives_one_row_per_issue_event_with_the_hb_at_its_issue(
     assert [r["linked_order_emrtype"] for r in rows] == ["", "", "", "2"]
 
 
+def test_each_event_carries_the_requesting_unit_of_its_linked_order(
+    pipeline: tuple[ModuleType, Path],
+) -> None:
+    # A fresh order placed from another unit (e.g. an ICU) moves the later
+    # event there; the ranking reader needs that unit, not the REQNO's.
+    b = Bundle()
+    b.order("R1", requesting_unit="WARD1")
+    b.order("R2", hours=20, status="1", requesting_unit="ICU1", audited=False)
+    b.unit("R1", "1", 4.6)
+    b.unit("R1", "2", 27.0)
+    b.hb(2, "7.1")
+    b.hb(25, "7.2")
+
+    rows = _events(_run(pipeline, b), "R1")
+
+    assert [r["linked_reqno"] for r in rows] == ["R1", "R2"]
+    assert [r["linked_order_rfrlct"] for r in rows] == ["WARD1", "ICU1"]
+
+
 def test_case_21_event_1_all_returned_is_returned_not_transfused(
     pipeline: tuple[ModuleType, Path],
 ) -> None:

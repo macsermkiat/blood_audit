@@ -43,6 +43,7 @@ from bba.attribution import (
     load_dct_registry,
     load_order_labs,
     load_reqno_to_doctor,
+    load_reqno_to_unit,
     make_physician_resolver,
     make_ward_resolver,
     needs_review_verdict_projector,
@@ -286,6 +287,33 @@ class TestLoadReqnoToDoctor:
             tmp_path / "BDVST.csv", ["68000001,x,302389", "68000001,y,302389"]
         )
         assert load_reqno_to_doctor(csv_path) == {"68000001": "302389"}
+
+
+class TestLoadReqnoToUnit:
+    """BDRFRLCT tells a ranking reader where a credited order was placed."""
+
+    def test_maps_reqno_to_requesting_unit_and_omits_blanks(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = tmp_path / "BDVST.csv"
+        csv_path.write_text(
+            "REQNO,DCTREQ,BDRFRLCT\n68000001,302389,6705201\n68000002,302380,\n",
+            encoding="utf-8",
+        )
+        assert load_reqno_to_unit(csv_path) == {"68000001": "6705201"}
+
+    def test_missing_column_fails_loud(self, tmp_path: Path) -> None:
+        csv_path = _write_bdvst_csv(tmp_path / "BDVST.csv", ["68000001,x,302389"])
+        with pytest.raises(ValueError, match="BDRFRLCT"):
+            load_reqno_to_unit(csv_path)
+
+    def test_conflicting_duplicate_reqno_fails_loud(self, tmp_path: Path) -> None:
+        csv_path = tmp_path / "BDVST.csv"
+        csv_path.write_text(
+            "REQNO,BDRFRLCT\n68000001,6705201\n68000001,2705601\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="requesting unit"):
+            load_reqno_to_unit(csv_path)
 
 
 # ---------------------------------------------------------------------------
