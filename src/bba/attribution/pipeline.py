@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
+from bba.attribution.bucket_context import aggregate_department_bucket_context
 from bba.attribution.lab_stats import (
     OrderLabValue,
     aggregate_department_lab_stats,
@@ -142,6 +143,9 @@ def build_rankings(
         n=n,
         min_orders=min_orders,
         group_stats=department_stats,
+        bucket_context=aggregate_department_bucket_context(
+            verdicts, reqno_to_doctor, dct_registry, bucket
+        ),
     )
     return RankingResult(
         doctors=RankingTable(

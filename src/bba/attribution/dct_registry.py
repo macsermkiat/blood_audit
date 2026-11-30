@@ -67,5 +67,6 @@ def load_dct_registry(path: Path) -> Mapping[str, DoctorRecord]:
                 ),
                 deptlct=(row["Deptlct"] or "").strip(),
                 deptname=(row["Deptname"] or "").strip(),
+                role=(row.get("Dcttypename") or "").strip(),
             )
     return registry

@@ -17,9 +17,15 @@ from __future__ import annotations
 import csv
 import html
 import io
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from bba.attribution.csv_support import format_cell as _format_cell
+from bba.attribution.doctor_list import DoctorListRow
+from bba.attribution.doctor_list_outputs import (
+    DOCTOR_LIST_CAVEAT,
+    render_doctor_list_table,
+)
 from bba.attribution.models import RankedRow, RankingResult, RankingTable
 from bba.feature_flags import RETURNS_LEDGER_ENABLED
 from bba.report_generator.csv_writer import CSV_ENCODING, CSV_NEWLINE
@@ -66,6 +72,19 @@ _MEAN_COLUMNS: tuple[_RankingColumn, ...] = (
     ("platelet_min_k_ul", lambda row: row.platelet_min),
     ("platelet_max_k_ul", lambda row: row.platelet_max),
 )
+# How sure the rate is and where the events came from (owner review
+# 2026-11-29): the Wilson 95% interval, then the requesting unit most bucket
+# events came from and the rest (the unit columns are filled on department
+# rows only).
+# Appended last so earlier column positions stay put.
+_CONTEXT_COLUMNS: tuple[_RankingColumn, ...] = (
+    ("bucket_rate_ci_low", lambda row: row.bucket_rate_ci_low),
+    ("bucket_rate_ci_high", lambda row: row.bucket_rate_ci_high),
+    ("bucket_top_unit", lambda row: row.bucket_top_unit),
+    ("bucket_top_unit_count", lambda row: row.bucket_top_unit_count),
+    ("bucket_other_unit_events", lambda row: row.bucket_other_unit_events),
+    ("bucket_other_unit_count", lambda row: row.bucket_other_unit_count),
+)
 
 
 def _ranking_columns() -> tuple[_RankingColumn, ...]:
@@ -78,6 +97,7 @@ def _ranking_columns() -> tuple[_RankingColumn, ...]:
         + (_RETURNS_COLUMNS if RETURNS_LEDGER_ENABLED else ())
         + _TRAILING_COLUMNS
         + _MEAN_COLUMNS
+        + _CONTEXT_COLUMNS
     )
 
 
@@ -86,24 +106,6 @@ def _ranking_csv_columns() -> tuple[str, ...]:
 
 
 RANKING_CSV_COLUMNS: tuple[str, ...] = _ranking_csv_columns()
-
-
-def _format_cell(value: object) -> str:
-    """Render one CSV cell, mirroring the report CSV writer's float and
-    bool conventions (``0.5`` not ``0.500000``; lowercase bools). A
-    ``None`` renders as an empty cell, not the literal ``"None"``."""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, float):
-        formatted = f"{value:.6f}"
-        if "." in formatted:
-            formatted = formatted.rstrip("0")
-            if formatted.endswith("."):
-                formatted += "0"
-        return formatted
-    return str(value)
 
 
 def _row_cells(row: RankedRow) -> list[str]:
@@ -131,6 +133,7 @@ th, td { border: 1px solid #cbd5e0; padding: 0.35rem 0.6rem;
 th { background: #edf2f7; }
 td.num { text-align: right; font-variant-numeric: tabular-nums; }
 tr.below-threshold td { color: #718096; }
+tr.flagged td { background: #fff5f5; }
 p.caveat { background: #fffbea; border: 1px solid #ecc94b;
            padding: 0.6rem 0.9rem; font-size: 0.9rem; }
 p.totals { font-size: 0.9rem; }
@@ -154,11 +157,41 @@ def _format_range(lo: float | None, hi: float | None, n: int) -> str:
     return "&mdash;"
 
 
-def _render_table(table: RankingTable) -> str:
+def _format_interval(lo: float | None, hi: float | None) -> str:
+    if lo is None or hi is None:
+        return "&mdash;"
+    return f"{lo:.2f}&ndash;{hi:.2f}"
+
+
+def _format_units(row: RankedRow, unit_labels: Mapping[str, str]) -> str:
+    """``code label k; m from j other units``; the label only when the owner
+    supplied one, and the remainder always shown."""
+    if row.bucket_top_unit_count == 0:
+        return "&mdash;"
+    code = row.bucket_top_unit or "unknown"
+    label = unit_labels.get(row.bucket_top_unit, "")
+    name = html.escape(f"{code} {label}" if label else code)
+    if row.bucket_other_unit_count == 0:
+        return f"{name} {row.bucket_top_unit_count} (all)"
+    plural = "unit" if row.bucket_other_unit_count == 1 else "units"
+    return (
+        f"{name} {row.bucket_top_unit_count}; {row.bucket_other_unit_events} from "
+        f"{row.bucket_other_unit_count} other {plural}"
+    )
+
+
+def _render_table(
+    table: RankingTable, unit_labels: Mapping[str, str], *, show_units: bool
+) -> str:
     returns_header = (
         '<th class="num">Returned, not transfused</th>'
         '<th class="num">Peri-op transfusion (exempt)</th>'
         if RETURNS_LEDGER_ENABLED
+        else ""
+    )
+    units_header = (
+        f"<th>Requesting units ({html.escape(table.bucket)} events)</th>"
+        if show_units
         else ""
     )
     header_cells = (
@@ -167,6 +200,8 @@ def _render_table(table: RankingTable) -> str:
         '<th class="num">Unresolved</th>'
         f"{returns_header}"
         f'<th class="num">{html.escape(table.bucket)} rate</th>'
+        '<th class="num">95% range</th>'
+        f"{units_header}"
         f"<th>N &ge; {table.min_orders}</th>"
         '<th class="num">Mean Hb (g/dL)</th>'
         '<th class="num">Hb range (g/dL)</th>'
@@ -183,6 +218,7 @@ def _render_table(table: RankingTable) -> str:
             if RETURNS_LEDGER_ENABLED
             else ""
         )
+        units_cell = f"<td>{_format_units(row, unit_labels)}</td>" if show_units else ""
         body_rows.append(
             f"<tr{css_class}>"
             f'<td class="num">{row.rank}</td>'
@@ -194,6 +230,9 @@ def _render_table(table: RankingTable) -> str:
             f'<td class="num">{row.unresolved_count}</td>'
             f"{returns_cell}"
             f'<td class="num">{_format_cell(row.bucket_rate)}</td>'
+            f'<td class="num">'
+            f"{_format_interval(row.bucket_rate_ci_low, row.bucket_rate_ci_high)}</td>"
+            f"{units_cell}"
             f"<td>{threshold_mark}</td>"
             f'<td class="num">{_format_mean(row.mean_hb, row.hb_order_n)}</td>'
             f'<td class="num">{_format_range(row.hb_min, row.hb_max, row.hb_order_n)}</td>'
@@ -206,29 +245,53 @@ def _render_table(table: RankingTable) -> str:
     return f"<table><thead><tr>{header_cells}</tr></thead><tbody>{''.join(body_rows)}</tbody></table>"
 
 
+def _has_units(result: RankingResult) -> bool:
+    """A verdict source without requesting units (rank_doctors.py) would
+    render every department as "unknown"; drop the column instead."""
+    return any(
+        row.bucket_top_unit or row.bucket_other_unit_count
+        for row in result.departments.rows
+    )
+
+
 def write_rankings_html(
     result: RankingResult,
     path: Path,
     *,
     verdict_source_label: str,
     title: str = "Blood-order appropriateness — top ordering doctors and departments",
+    unit_labels: Mapping[str, str] | None = None,
+    doctor_list: Sequence[DoctorListRow] | None = None,
 ) -> Path:
-    """Write the two ranking tables as one standalone HTML file.
+    """Write the doctor and department tables as one standalone HTML file.
 
     The caveat block states the verdict source, the ranked bucket, and
     the minimum-order threshold — the plan requires these visible in the
-    artifact so a 300-sample table cannot be over-read.
+    artifact so a 300-sample table cannot be over-read. With ``doctor_list``
+    the doctor section is the full, unranked doctor list (owner decision
+    2026-11-30) instead of the top-N doctor table.
     """
     totals = result.totals
+    labels = unit_labels or {}
     bucket = html.escape(result.doctors.bucket)
     min_orders = result.doctors.min_orders
+    show_units = _has_units(result)
+    units_note = (
+        "'Requesting units' names the requesting unit (BDVST.BDRFRLCT of the "
+        f"linked order) most of the department's {bucket} events came from, "
+        "then how many came from other units. "
+        if show_units
+        else ""
+    )
+    ranked = "The department table is" if doctor_list is not None else "Tables are"
+    omitted = "Departments" if doctor_list is not None else "Groups"
     caveat = (
         f"Verdict source: {html.escape(verdict_source_label)}. "
-        f"Tables are ranked by {bucket} rate among groups with "
+        f"{ranked} ranked by {bucket} rate among groups with "
         f"N &ge; {min_orders} scored issue events; groups below that threshold are "
         "listed after the qualified rows, ranked by count, and shown "
         "greyed — a rate computed on 1&ndash;4 events is not comparable. "
-        f"Groups with zero {bucket} events are omitted entirely. "
+        f"{omitted} with zero {bucket} events are omitted entirely. "
         "Unresolved = needs-review + insufficient-evidence; cohort "
         "totals below cover all groups, including omitted ones. "
         "Mean Hb (g/dL) is the mean pre-transfusion haemoglobin over the "
@@ -238,7 +301,14 @@ def write_rankings_html(
         "carried a usable value, and a column shows &mdash; when none did. "
         "The range columns give the lowest and highest value among those "
         "same events. Each issue event is credited to the doctor of its "
-        "linked order."
+        "linked order. "
+        "The 95% range is the Wilson interval of the rate: where two groups' "
+        "ranges overlap, their order in the table is not a real difference. "
+        "It treats events as independent; several events from one patient "
+        "are linked, so the true range is wider. "
+        f"{units_note}"
+        "ICU and ward events are judged on the same criteria; "
+        "events exempted as peri-operative are not in N."
     )
     returns_total = (
         f"; {totals.returned_not_transfused} returned/not-transfused excluded"
@@ -252,6 +322,14 @@ def write_rankings_html(
         f"{totals.inappropriate} inappropriate / "
         f"{totals.unresolved} unresolved{returns_total}."
     )
+    doctor_section = (
+        "<h2>Ordering doctors</h2>\n"
+        f'<p class="caveat">{html.escape(DOCTOR_LIST_CAVEAT)}</p>\n'
+        f"{render_doctor_list_table(doctor_list, labels)}\n"
+        if doctor_list is not None
+        else f"<h2>Top {result.doctors.n} ordering doctors</h2>\n"
+        f"{_render_table(result.doctors, labels, show_units=False)}\n"
+    )
     document = (
         "<!DOCTYPE html>\n"
         '<html lang="th">\n<head>\n<meta charset="utf-8">\n'
@@ -260,10 +338,9 @@ def write_rankings_html(
         f"<h1>{html.escape(title)}</h1>\n"
         f'<p class="caveat">{caveat}</p>\n'
         f'<p class="totals">{totals_line}</p>\n'
-        f"<h2>Top {result.doctors.n} ordering doctors</h2>\n"
-        f"{_render_table(result.doctors)}\n"
+        f"{doctor_section}"
         f"<h2>Top {result.departments.n} departments</h2>\n"
-        f"{_render_table(result.departments)}\n"
+        f"{_render_table(result.departments, labels, show_units=show_units)}\n"
         "</body>\n</html>\n"
     )
     path.write_text(document, encoding="utf-8")

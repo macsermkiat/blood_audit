@@ -10,7 +10,9 @@ events with different verdicts and different linked orders (blood_audit #276).
 
 from __future__ import annotations
 
+import csv
 import importlib.util
+import io
 import json
 import sys
 from pathlib import Path
@@ -31,18 +33,21 @@ def rank() -> ModuleType:
     return mod
 
 
-_REPORT_HEADER = "audit_id,reqno,linked_reqno,event_seq,classification,component\n"
+_REPORT_HEADER = (
+    "audit_id,reqno,linked_reqno,event_seq,classification,component,"
+    "linked_order_rfrlct,linkage_rule\n"
+)
 
 
 def _work(tmp_path: Path) -> Path:
     (tmp_path / "report.csv").write_text(
         _REPORT_HEADER
-        + "a1,R1,R1,1,APPROPRIATE,red_cell\n"  # deterministic clear, no LLM row
-        "a2,R2,R2,1,NEEDS_REVIEW,red_cell\n"  # routed to the LLM
-        "a3,R3,R3,1,NEEDS_REVIEW,platelet\n"  # routed to the LLM
-        "p4,R4,,,excluded,\n"  # REQNO-level row: listed, not scored
-        "a5,R5,R5,1,RETURNED_NOT_TRANSFUSED,platelet\n"
-        "a6,R6,R6,1,PERIOP_TRANSFUSION_EXEMPT,red_cell\n",
+        + "a1,R1,R1,1,APPROPRIATE,red_cell,6705201,own\n"  # deterministic clear, no LLM row
+        "a2,R2,R2,1,NEEDS_REVIEW,red_cell, 1508701 ,standing_order\n"  # routed to the LLM
+        "a3,R3,R3,1,NEEDS_REVIEW,platelet,6705201,own\n"  # routed to the LLM
+        "p4,R4,,,excluded,,,\n"  # REQNO-level row: listed, not scored
+        "a5,R5,R5,1,RETURNED_NOT_TRANSFUSED,platelet,6705201,own\n"
+        "a6,R6,R6,1,PERIOP_TRANSFUSION_EXEMPT,red_cell,,own\n",
         encoding="utf-8",
     )
     (tmp_path / "llm_report.json").write_text(
@@ -137,10 +142,10 @@ def _case_21_work(tmp_path: Path) -> Path:
     """Four events of one REQNO: event 1 returned under its own order, events
     2-4 caused by fresh orders. Only event 3 went to the LLM."""
     (tmp_path / "report.csv").write_text(
-        _REPORT_HEADER + "e1,R21,R21,1,RETURNED_NOT_TRANSFUSED,red_cell\n"
-        "e2,R21,F2,2,NEEDS_REVIEW,red_cell\n"
-        "e3,R21,F3,3,NEEDS_REVIEW,red_cell\n"
-        "e4,R21,F4,4,PERIOP_TRANSFUSION_EXEMPT,red_cell\n",
+        _REPORT_HEADER + "e1,R21,R21,1,RETURNED_NOT_TRANSFUSED,red_cell,6705201,own\n"
+        "e2,R21,F2,2,NEEDS_REVIEW,red_cell,6705201,fresh_order\n"
+        "e3,R21,F3,3,NEEDS_REVIEW,red_cell,6705201,fresh_order\n"
+        "e4,R21,F4,4,PERIOP_TRANSFUSION_EXEMPT,red_cell,6705201,fresh_order\n",
         encoding="utf-8",
     )
     (tmp_path / "llm_report.json").write_text(
@@ -177,7 +182,7 @@ def test_a_repeated_audit_id_in_the_report_fails_loud(
 ) -> None:
     work = _case_21_work(tmp_path)
     with (work / "report.csv").open("a", encoding="utf-8") as fh:
-        fh.write("e2,R21,F2,2,APPROPRIATE,red_cell\n")
+        fh.write("e2,R21,F2,2,APPROPRIATE,red_cell,6705201,fresh_order\n")
 
     with pytest.raises(ValueError, match="e2"):
         rank.merged_verdicts(work, "red_cell")
@@ -194,3 +199,145 @@ def test_a_reqno_level_report_without_audit_ids_fails_loud(
 
     with pytest.raises(ValueError, match="audit_id"):
         rank.merged_verdicts(tmp_path, "red_cell")
+
+
+def test_each_event_carries_who_decided_it_where_from_and_how_it_was_linked(
+    rank: ModuleType, tmp_path: Path
+) -> None:
+    # The page states how many inappropriate verdicts were model judgements,
+    # the department table names the requesting unit, and the doctor list
+    # keeps standing-order events out of the orderer's rate. A stale LLM row
+    # on a deterministic terminal (a6) must not count as a model decision.
+    records = {r.audit_id: r for r in rank.merged_verdicts(_work(tmp_path), "red_cell")}
+
+    assert {a: r.model_decided for a, r in records.items()} == {
+        "a1": False,
+        "a2": True,
+        "a6": False,
+    }
+    assert records["a2"].requesting_unit == "1508701"
+    assert records["a6"].requesting_unit == ""
+    assert records["a2"].linkage_rule == "standing_order"
+    assert records["a1"].linkage_rule == "own"
+
+
+@pytest.mark.parametrize("column", ["linked_order_rfrlct", "linkage_rule"])
+def test_a_report_without_an_event_column_fails_loud(
+    rank: ModuleType, tmp_path: Path, column: str
+) -> None:
+    # A report from before #289 would show every unit as unknown and every
+    # event as the orderer's own; the ranking must refuse it, not guess.
+    header = _REPORT_HEADER.replace(f",{column}", "")
+    (tmp_path / "report.csv").write_text(
+        header + "a1,R1,R1,1,APPROPRIATE,red_cell,x\n", encoding="utf-8"
+    )
+    (tmp_path / "llm_report.json").write_text("[]", encoding="utf-8")
+
+    with pytest.raises(ValueError, match=column):
+        rank.merged_verdicts(tmp_path, "red_cell")
+
+
+def test_owner_labels_load_by_audit_id(rank: ModuleType, tmp_path: Path) -> None:
+    path = tmp_path / "labels.csv"
+    path.write_text(
+        "reqno,event_seq,audit_id,owner_label,owner_reason\n"
+        "R1,1,a1,INAPPROPRIATE,x\nR2,1,a2,APPROPRIATE,y\n",
+        encoding="utf-8",
+    )
+    assert rank.load_owner_labels(path) == {"a1": "INAPPROPRIATE", "a2": "APPROPRIATE"}
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        (
+            "a1,INAPROPRIATE\n",
+            "unknown owner_label",
+        ),  # a typo would count as unconfirmed
+        ("a1,INAPPROPRIATE\na1,APPROPRIATE\n", "labelled twice"),
+    ],
+)
+def test_owner_labels_fail_loud_on_a_typo_or_a_repeat(
+    rank: ModuleType, tmp_path: Path, rows: str, message: str
+) -> None:
+    path = tmp_path / "labels.csv"
+    path.write_text("audit_id,owner_label\n" + rows, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        rank.load_owner_labels(path)
+
+
+def test_unit_labels_fail_loud_on_a_unit_listed_twice(
+    rank: ModuleType, tmp_path: Path
+) -> None:
+    path = tmp_path / "units.csv"
+    path.write_text("unit,label\n6705201,SICU\n6705201,MICU\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="twice"):
+        rank.load_unit_labels(path)
+    path.write_text("unit,label\n6705201,SICU\n", encoding="utf-8")
+    assert rank.load_unit_labels(path) == {"6705201": "SICU"}
+
+
+def test_main_writes_the_doctor_list_page_with_labels_and_the_model_sentence(
+    rank: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    # The production run: the list CSV replaces the top-N doctor CSV, the
+    # owner's unit and verdict labels reach the page, and the page states
+    # how many inappropriate verdicts were model judgements.
+    lab_cols = ",hb_value_g_dl,hb_freshness,platelet_count_k_ul,platelet_freshness"
+    (tmp_path / "report.csv").write_text(
+        _REPORT_HEADER.rstrip("\n") + lab_cols + "\n"
+        "a1,R1,R1,1,APPROPRIATE,red_cell,6705201,own,,missing,,missing\n"
+        "a2,R2,R2,1,NEEDS_REVIEW,red_cell,6705201,own,,missing,,missing\n"
+        "a3,R3,R3,1,PREOP_OVER_RESERVATION,red_cell,1508701,own,,missing,,missing\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "llm_report.json").write_text(
+        json.dumps(
+            [
+                {
+                    "audit_id": "a2",
+                    "reqno": "R2",
+                    "llm_final": {"final_classification": "INAPPROPRIATE"},
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bdvst = tmp_path / "BDVST.csv"
+    bdvst.write_text("REQNO,DCTREQ\nR1,D1\nR2,D1\nR3,D2\n", encoding="utf-8")
+    dct = tmp_path / "DCT.csv"
+    dct.write_text(
+        "Dct,Prefix,Fname,Lname,Deptlct,Deptname,Dcttypename\n"
+        "D1,,a,b,ANES,Anesthesia,resident\nD2,,c,d,SURG,Surgery,staff\n",
+        encoding="utf-8",
+    )
+    units = tmp_path / "units.csv"
+    units.write_text("unit,label\n6705201,SICU\n", encoding="utf-8")
+    owner = tmp_path / "owner.csv"
+    owner.write_text(
+        "audit_id,owner_label\na2,INAPPROPRIATE\nzz,APPROPRIATE\n", encoding="utf-8"
+    )
+    for name, value in (
+        ("WORK", tmp_path),
+        ("BDVST_CSV", bdvst),
+        ("DCT_CSV", dct),
+        ("UNIT_LABELS_CSV", str(units)),
+        ("OWNER_LABELS_CSV", str(owner)),
+    ):
+        monkeypatch.setattr(rank, name, value)
+
+    assert rank.main(["red_cell"]) == 0
+
+    doctor_csv = (tmp_path / "red_cell_doctor_list.csv").read_text(encoding="utf-8")
+    assert len(doctor_csv.splitlines()) == 3  # header + D1 + D2
+    assert not (tmp_path / "red_cell_doctor_ranking.csv").exists()
+    page = (tmp_path / "red_cell_doctor_rankings.html").read_text(encoding="utf-8")
+    assert "1 of 2 inappropriate verdicts are the LLM leg" in page
+    assert "6705201 SICU" in page
+    rows = {r["doctor_id"]: r for r in csv.DictReader(io.StringIO(doctor_csv))}
+    assert (rows["D1"]["owner_reviewed"], rows["D1"]["owner_confirmed"]) == ("1", "1")
+    assert rows["D1"]["role"] == "resident"
+    assert (
+        "owner labels: 2 in file, 1 match red_cell events here"
+        in capsys.readouterr().out
+    )

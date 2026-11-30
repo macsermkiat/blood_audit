@@ -31,6 +31,12 @@ terminal verdict, so neither may count for or against a doctor)."""
 Dimension = Literal["doctor", "department"]
 
 
+LinkageRule = Literal["own", "fresh_order", "standing_order"]
+"""How an issue event found the order it is credited to (report.csv
+``linkage_rule``): its own order, a fresh order placed between two issues,
+or an older order still standing when a later unit was issued."""
+
+
 UNATTRIBUTED_DOCTOR_ID = "unattributed-doctor"
 """Sentinel physician_id for orders whose BDVST row has no ``DCTREQ``
 (~0.2% of the cohort). Mirrors the dashboard's ``unattributed-ward``
@@ -60,6 +66,17 @@ class EventVerdict(BaseModel):
     linked_reqno: str = Field(min_length=1)
     component: str
     verdict: str
+    model_decided: bool = False
+    """True when the LLM leg's final verdict replaced the deterministic
+    verdict the event was routed from; the ranking page states how many
+    inappropriate verdicts are model judgements."""
+    requesting_unit: str = ""
+    """``BDVST.BDRFRLCT`` of the linked order (report.csv
+    ``linked_order_rfrlct``); empty when the order names none."""
+    linkage_rule: LinkageRule = "own"
+    """A ``standing_order`` event is a later unit issued against an older
+    order; whoever was on duty at issue may have decided it, so the doctor
+    list keeps it out of the orderer's rate."""
 
 
 class DoctorRecord(BaseModel):
@@ -78,6 +95,9 @@ class DoctorRecord(BaseModel):
     display_name: str
     deptlct: str
     deptname: str
+    role: str = ""
+    """``Dcttypename`` (resident, fellow, staff, ...); empty when the
+    registry export has no such column."""
 
 
 class RankedRow(BaseModel):
@@ -132,6 +152,18 @@ class RankedRow(BaseModel):
     platelet_max: float | None = None
     """Lowest / highest pre-transfusion platelet count (×10³/µL) among the
     same orders the mean is over; ``None`` exactly when ``mean_platelet`` is."""
+    bucket_rate_ci_low: float | None = Field(default=None, ge=0.0, le=1.0)
+    bucket_rate_ci_high: float | None = Field(default=None, ge=0.0, le=1.0)
+    """Wilson 95% interval of ``bucket_rate``; ``None`` when
+    ``total_orders == 0``. Shows how far apart two rates must be before
+    their rank order means anything."""
+    bucket_top_unit: str = ""
+    bucket_top_unit_count: int = Field(default=0, ge=0)
+    bucket_other_unit_events: int = Field(default=0, ge=0)
+    bucket_other_unit_count: int = Field(default=0, ge=0)
+    """The requesting unit most of the bucket's events came from and how
+    many, then how many came from how many other units, so the remainder is
+    never hidden. Ties break by unit code. All empty / 0 when the bucket is."""
 
 
 class RankingTable(BaseModel):

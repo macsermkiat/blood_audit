@@ -22,7 +22,29 @@ uv run python scripts/pilot/rank_merged.py platelet
 
 The two files join on `audit_id`. The model verdict replaces a deterministic verdict only when the deterministic result routed the event for further review. Deterministic terminal decisions remain final for the merge. A model `audit_id` absent from the report fails validation, and so does a repeated `audit_id`. REQNO-level `excluded` rows are not ranked.
 
-Each component writes `<component>_doctor_ranking.csv`, `<component>_department_ranking.csv`, and `<component>_doctor_rankings.html` under `BBA_PILOT_WORK_DIR`.
+Each component writes `<component>_doctor_list.csv`, `<component>_department_ranking.csv`, and `<component>_doctor_rankings.html` under `BBA_PILOT_WORK_DIR`.
+
+`report.csv` must have the `linked_order_rfrlct` and `linkage_rule` columns. A report without them fails the script. Rerun `run_pipeline.py` to produce one.
+
+Two inputs are optional:
+
+- `BBA_UNIT_LABELS_CSV` names a CSV with the columns `unit,label`. The page shows each label next to its requesting-unit code, for example `6705201,SICU`.
+- `BBA_OWNER_LABELS_CSV` names the owner's per-event labels, with the columns `audit_id,owner_label`.
+
+A repeated unit, a repeated `audit_id`, or an unknown owner label fails the script.
+
+### Read the doctor list
+
+The doctor list has one row for each doctor credited with a scored event. Doctors with no inappropriate event are included. The rows are sorted by excess inappropriate events and have no rank number.
+
+- **Events** and **Inappropriate** count only orders that the doctor placed. These are the event's own order and a fresh order placed between two issues. A standing-order event is a later unit issued against the doctor's older order. It is counted in its own column and is not in the rate.
+- **Expected** is the number of inappropriate events the doctor would have at the rate of the other doctors who ordered from the same requesting units. The doctor is left out of their own comparison. If no other doctor ordered from a unit, the other doctors' hospital-wide rate is used, and the Expected cell says how many events that covers. **Excess** is Inappropriate minus Expected.
+- **Above expected** is marked only when the doctor has at least 5 events and the low end of the Wilson 95% range is above that expected rate.
+- **Owner-confirmed** shows how many of the doctor's inappropriate events have an owner label, and how many of those the owner also labelled inappropriate.
+
+The doctor is the person who entered the order (`BDVST.DCTREQ`). The export does not show the decision of a supervising doctor.
+
+The department table is still ranked by rate. Its requesting-units column names the unit that most inappropriate events came from, and the number that came from other units. Unlike the doctor list, the department table includes standing-order events.
 
 ## Rank stored pipeline rows
 
