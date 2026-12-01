@@ -71,15 +71,21 @@ DOCTOR_LIST_CAVEAT = (
     "department table still counts those events. Expected is how many "
     "inappropriate events the doctor would have at the rate of the other "
     "doctors ordering from the same requesting units; the doctor is left out "
-    "of their own comparison. Where no other doctor ordered from a unit, the "
-    "other doctors' hospital rate is used and the Expected cell says for how "
-    f"many events. 'Above expected' is marked only with at least "
+    "of their own comparison. Where the unit is unknown or no other doctor "
+    "ordered from it, the rate of all other doctors in this audit is used "
+    "(only the events in this report, not the whole hospital), and the "
+    "Expected cell says for how many events. Orders with no recorded doctor "
+    "are listed for the totals but are nobody's peers, since they may be the "
+    "doctor's own; where there is no one to compare with, Expected and "
+    f"Excess are empty. 'Above expected' is marked only with at least "
     f"{MIN_EVENTS_TO_FLAG} events and when the low end of the 95% range is "
     "above that expected rate. The 95% range treats events as independent; "
     "several events from one patient are linked, so the true range is wider. "
     "Owner-confirmed: of the doctor's inappropriate events a clinician has "
     "labelled, how many the clinician also judged inappropriate; labels on "
-    "other events are not counted here."
+    "other events are not counted here. 'Labels not supplied' means the run "
+    "had no owner label file; 'none labelled' means the file has no label "
+    "for any of this doctor's inappropriate events."
 )
 
 
@@ -98,23 +104,39 @@ def _rate_cell(row: DoctorListRow) -> str:
 def _trigger_cell(row: DoctorListRow) -> str:
     lab = row.lab
     if lab.hb_order_n and lab.mean_hb is not None:
-        return f"Hb {lab.mean_hb:.1f} g/dL (n={lab.hb_order_n})"
+        return (
+            f"Hb {lab.mean_hb:.1f} g/dL (n={lab.hb_order_n}; "
+            f"{lab.hb_min:.1f}&ndash;{lab.hb_max:.1f})"
+        )
     if lab.platelet_order_n and lab.mean_platelet is not None:
-        return f"Plt {lab.mean_platelet:.0f} (n={lab.platelet_order_n})"
+        return (
+            f"Plt {lab.mean_platelet:.0f} &times;10&sup3;/&micro;L "
+            f"(n={lab.platelet_order_n}; "
+            f"{lab.platelet_min:.0f}&ndash;{lab.platelet_max:.0f})"
+        )
     return "&mdash;"
 
 
 def _expected_cell(row: DoctorListRow) -> str:
+    if row.expected is None:
+        return "&mdash; (no other doctor to compare with)"
     if row.no_peer_events == 0:
         return f"{row.expected:.1f}"
     return (
-        f"{row.expected:.1f} ({row.no_peer_events} vs hospital rate: no peers in unit)"
+        f"{row.expected:.1f} ({row.no_peer_events} vs other doctors in this audit: "
+        "unit unknown or no other doctor in it)"
     )
 
 
+def _excess_cell(row: DoctorListRow) -> str:
+    return "&mdash;" if row.excess is None else f"{row.excess:+.1f}"
+
+
 def _owner_cell(row: DoctorListRow) -> str:
+    if row.owner_reviewed is None:
+        return "labels not supplied"
     if row.owner_reviewed == 0:
-        return "not reviewed"
+        return "none labelled"
     return f"{row.owner_confirmed} of {row.owner_reviewed}"
 
 
@@ -128,7 +150,7 @@ def render_doctor_list_table(
         '<th class="num">Rate (95% range)</th><th class="num">Expected</th>'
         '<th class="num">Excess</th><th>Above expected</th>'
         '<th class="num">Later units on their order (inappropriate of scored)</th>'
-        "<th>Owner-confirmed</th><th>Mean pre-transfusion value</th>"
+        "<th>Owner-confirmed</th><th>Mean pre-transfusion value (n; range)</th>"
     )
     body = []
     for row in rows:
@@ -150,7 +172,7 @@ def render_doctor_list_table(
             f'<td class="num">{row.inappropriate}</td>'
             f'<td class="num">{_rate_cell(row)}</td>'
             f'<td class="num">{_expected_cell(row)}</td>'
-            f'<td class="num">{row.excess:+.1f}</td>'
+            f'<td class="num">{_excess_cell(row)}</td>'
             f"<td>{'yes' if row.above_expected else 'no'}</td>"
             f'<td class="num">{row.later_issued_inappropriate} of {row.later_issued_scored}</td>'
             f"<td>{_owner_cell(row)}</td>"

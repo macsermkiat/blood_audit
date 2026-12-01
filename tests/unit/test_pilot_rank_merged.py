@@ -277,12 +277,15 @@ def test_unit_labels_fail_loud_on_a_unit_listed_twice(
     assert rank.load_unit_labels(path) == {"6705201": "SICU"}
 
 
-def test_main_writes_the_doctor_list_page_with_labels_and_the_model_sentence(
-    rank: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+def _production_inputs(
+    rank: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    units_text: str = "unit,label\n6705201,SICU\n",
+    owner_text: str | None = "audit_id,owner_label\na2,INAPPROPRIATE\nzz,APPROPRIATE\n",
 ) -> None:
-    # The production run: the list CSV replaces the top-N doctor CSV, the
-    # owner's unit and verdict labels reach the page, and the page states
-    # how many inappropriate verdicts were model judgements.
+    """A work dir with three red-cell events from two doctors, one LLM verdict."""
     lab_cols = ",hb_value_g_dl,hb_freshness,platelet_count_k_ul,platelet_freshness"
     (tmp_path / "report.csv").write_text(
         _REPORT_HEADER.rstrip("\n") + lab_cols + "\n"
@@ -312,32 +315,101 @@ def test_main_writes_the_doctor_list_page_with_labels_and_the_model_sentence(
         encoding="utf-8",
     )
     units = tmp_path / "units.csv"
-    units.write_text("unit,label\n6705201,SICU\n", encoding="utf-8")
-    owner = tmp_path / "owner.csv"
-    owner.write_text(
-        "audit_id,owner_label\na2,INAPPROPRIATE\nzz,APPROPRIATE\n", encoding="utf-8"
-    )
+    units.write_text(units_text, encoding="utf-8")
+    owner = ""
+    if owner_text is not None:
+        owner_path = tmp_path / "owner.csv"
+        owner_path.write_text(owner_text, encoding="utf-8")
+        owner = str(owner_path)
     for name, value in (
         ("WORK", tmp_path),
         ("BDVST_CSV", bdvst),
         ("DCT_CSV", dct),
         ("UNIT_LABELS_CSV", str(units)),
-        ("OWNER_LABELS_CSV", str(owner)),
+        ("OWNER_LABELS_CSV", owner),
     ):
         monkeypatch.setattr(rank, name, value)
 
+
+def _doctor_rows(tmp_path: Path) -> dict[str, dict[str, str]]:
+    text = (tmp_path / "red_cell_doctor_list.csv").read_text(encoding="utf-8")
+    return {r["doctor_id"]: r for r in csv.DictReader(io.StringIO(text))}
+
+
+def test_main_writes_the_doctor_list_page_with_labels_and_the_model_sentence(
+    rank: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    # The production run: the list CSV replaces the top-N doctor CSV, the
+    # owner's unit and verdict labels reach the page, and the page states
+    # how many inappropriate verdicts were model judgements.
+    _production_inputs(rank, tmp_path, monkeypatch)
+
     assert rank.main(["red_cell"]) == 0
 
-    doctor_csv = (tmp_path / "red_cell_doctor_list.csv").read_text(encoding="utf-8")
-    assert len(doctor_csv.splitlines()) == 3  # header + D1 + D2
+    rows = _doctor_rows(tmp_path)
+    assert set(rows) == {"D1", "D2"}
     assert not (tmp_path / "red_cell_doctor_ranking.csv").exists()
     page = (tmp_path / "red_cell_doctor_rankings.html").read_text(encoding="utf-8")
     assert "1 of 2 inappropriate verdicts are the LLM leg" in page
     assert "6705201 SICU" in page
-    rows = {r["doctor_id"]: r for r in csv.DictReader(io.StringIO(doctor_csv))}
     assert (rows["D1"]["owner_reviewed"], rows["D1"]["owner_confirmed"]) == ("1", "1")
     assert rows["D1"]["role"] == "resident"
     assert (
         "owner labels: 2 in file, 1 match red_cell events here"
         in capsys.readouterr().out
     )
+
+
+def test_the_page_says_when_owner_labels_were_supplied_and_how_many_matched(
+    rank: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The page is read without the terminal. A label file keyed by the wrong
+    # id must not look like a review that found nothing.
+    _production_inputs(
+        rank, tmp_path, monkeypatch, owner_text="audit_id,owner_label\nzz,APPROPRIATE\n"
+    )
+    assert rank.main(["red_cell"]) == 0
+    page = (tmp_path / "red_cell_doctor_rankings.html").read_text(encoding="utf-8")
+    assert "owner labels: 1 in file, 0 match these events" in page
+
+
+def test_without_an_owner_label_file_the_review_columns_are_blank_not_zero(
+    rank: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Zero would say no event was confirmed; blank says no labels were given.
+    _production_inputs(rank, tmp_path, monkeypatch, owner_text=None)
+    assert rank.main(["red_cell"]) == 0
+    row = _doctor_rows(tmp_path)["D1"]
+    assert (row["owner_reviewed"], row["owner_confirmed"]) == ("", "")
+    page = (tmp_path / "red_cell_doctor_rankings.html").read_text(encoding="utf-8")
+    assert "owner labels: not supplied" in page
+    assert "labels not supplied" in page
+
+
+def test_a_bad_unit_label_file_fails_before_any_output_is_written(
+    rank: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Failing after the CSVs are written leaves new CSVs beside last run's page.
+    _production_inputs(
+        rank,
+        tmp_path,
+        monkeypatch,
+        units_text="unit,label\n6705201,SICU\n6705201,MICU\n",
+    )
+    with pytest.raises(ValueError, match="twice"):
+        rank.main(["red_cell"])
+    assert not list(tmp_path.glob("red_cell_*"))
+
+
+def test_a_doctor_ranking_csv_left_by_an_older_run_is_called_out(
+    rank: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    # The script no longer writes it, so an old copy would sit beside the new
+    # outputs looking current.
+    _production_inputs(rank, tmp_path, monkeypatch)
+    stale = tmp_path / "red_cell_doctor_ranking.csv"
+    stale.write_text("old\n", encoding="utf-8")
+    assert rank.main(["red_cell"]) == 0
+    err = capsys.readouterr().err
+    assert str(stale) in err
+    assert "older version" in err

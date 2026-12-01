@@ -33,7 +33,9 @@ import csv
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import cast
 
 from bba.attribution import (
     EventVerdict,
@@ -46,6 +48,7 @@ from bba.attribution import (
     write_ranking_csv,
     write_rankings_html,
 )
+from bba.attribution.models import LinkageRule
 
 WORK = Path(os.environ.get("BBA_PILOT_WORK_DIR", "/tmp/bba_mini"))
 _BLOODBANK = Path(__file__).resolve().parents[2].parent / "Bloodbank" / "data"
@@ -193,7 +196,8 @@ def merged_verdicts(work: Path, component: str) -> tuple[EventVerdict, ...]:
                 verdict=llm[audit_id] if model_decided else row["classification"],
                 model_decided=model_decided,
                 requesting_unit=row["linked_order_rfrlct"].strip(),
-                linkage_rule=row["linkage_rule"].strip(),
+                # pydantic rejects a value outside LinkageRule at construction.
+                linkage_rule=cast(LinkageRule, row["linkage_rule"].strip()),
             )
         )
     return tuple(out)
@@ -211,6 +215,18 @@ def _model_decided_sentence(verdicts: tuple[EventVerdict, ...]) -> str:
     )
 
 
+def _owner_label_note(
+    owner_labels: Mapping[str, str] | None, verdicts: tuple[EventVerdict, ...]
+) -> str:
+    """Whether owner labels were supplied and how many match. On the page,
+    because a file keyed by the wrong id would otherwise read as a review
+    that found nothing."""
+    if owner_labels is None:
+        return "owner labels: not supplied"
+    matched = len(set(owner_labels) & {v.audit_id for v in verdicts})
+    return f"owner labels: {len(owner_labels)} in file, {matched} match these events"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1 or args[0] not in COMPONENTS:
@@ -225,6 +241,12 @@ def main(argv: list[str] | None = None) -> int:
     if not verdicts:
         print(f"no {component} events in {WORK / 'report.csv'}", file=sys.stderr)
         return 1
+    # Both optional label files are checked before the first write, so a
+    # rejected file cannot leave new CSVs beside last run's page.
+    unit_labels = load_unit_labels(Path(UNIT_LABELS_CSV)) if UNIT_LABELS_CSV else None
+    owner_labels = (
+        load_owner_labels(Path(OWNER_LABELS_CSV)) if OWNER_LABELS_CSV else None
+    )
     reqno_to_doctor = load_reqno_to_doctor(BDVST_CSV)
     dct_registry = load_dct_registry(DCT_CSV)
     order_labs = load_order_labs(WORK / "report.csv")
@@ -233,9 +255,6 @@ def main(argv: list[str] | None = None) -> int:
         reqno_to_doctor=reqno_to_doctor,
         dct_registry=dct_registry,
         order_labs=order_labs,
-    )
-    owner_labels = (
-        load_owner_labels(Path(OWNER_LABELS_CSV)) if OWNER_LABELS_CSV else None
     )
     doctor_list = build_doctor_list(
         verdicts,
@@ -257,12 +276,11 @@ def main(argv: list[str] | None = None) -> int:
             f"{result.totals.total} scored {component} issue events; deterministic "
             "verdicts with the LLM leg's final verdict where it ran; each event "
             "credited to the doctor of its linked order; "
-            f"{_model_decided_sentence(verdicts)}"
+            f"{_model_decided_sentence(verdicts)}; "
+            f"{_owner_label_note(owner_labels, verdicts)}"
         ),
         title="Blood-order appropriateness: ordering doctors and departments",
-        unit_labels=load_unit_labels(Path(UNIT_LABELS_CSV))
-        if UNIT_LABELS_CSV
-        else None,
+        unit_labels=unit_labels,
         doctor_list=doctor_list,
     )
     t = result.totals
@@ -274,13 +292,18 @@ def main(argv: list[str] | None = None) -> int:
         f"periop exempt {t.periop_transfusion_exempt}"
     )
     if owner_labels is not None:
-        # A label file keyed by the wrong id would show every doctor as
-        # "not reviewed", which reads like no review was done.
         matched = len(set(owner_labels) & {v.audit_id for v in verdicts})
         print(
             f"  owner labels: {len(owner_labels)} in file, {matched} match {component} events here"
         )
     print(f"  {doctor_csv}\n  {dept_csv}\n  {html}")
+    stale = WORK / f"{component}_doctor_ranking.csv"
+    if stale.exists():
+        print(
+            f"stale: {stale} was written by an older version of this script "
+            f"and is not current; {doctor_csv.name} replaces it. Delete it.",
+            file=sys.stderr,
+        )
     return 0
 
 

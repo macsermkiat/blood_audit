@@ -23,6 +23,13 @@ from bba.attribution import (
     write_rankings_html,
 )
 from bba.attribution.bucket_context import aggregate_department_bucket_context
+from bba.attribution.doctor_list import DoctorListRow
+from bba.attribution.doctor_list_outputs import (
+    DOCTOR_LIST_CAVEAT,
+    render_doctor_list_table,
+)
+from bba.attribution.lab_stats import GroupLabStats
+from bba.attribution.models import UNATTRIBUTED_DOCTOR_ID
 
 SICU, WARD = "6705201", "1508701"
 
@@ -44,7 +51,8 @@ def _events(spec: Sequence[tuple[str, str, str, str]]) -> tuple[EventVerdict, ..
 
 
 def _doctors(spec: Sequence[tuple[str, str, str, str]]) -> dict[str, str]:
-    return {f"R{i}": doctor for i, (doctor, *_) in enumerate(spec)}
+    """A blank doctor leaves the order without ``DCTREQ`` (unattributed)."""
+    return {f"R{i}": doctor for i, (doctor, *_) in enumerate(spec) if doctor}
 
 
 _REGISTRY = {
@@ -375,3 +383,112 @@ def test_a_source_without_requesting_units_shows_no_unit_column(tmp_path: Path) 
     ).read_text(encoding="utf-8")
     assert "Requesting units" not in page
     assert "unknown" not in page
+
+
+def test_a_doctor_with_no_one_to_compare_with_is_never_flagged() -> None:
+    # With no other doctor's events, a 0% "peer rate" is a missing number,
+    # not a measurement; it would flag any doctor working alone.
+    spec = [("D1", SICU, "INAPPROPRIATE", "own")] * 5
+    row = _rows(spec)[0]["D1"]
+    assert row.expected is None
+    assert row.excess is None
+    assert row.above_expected is False
+
+
+def test_orders_with_no_doctor_are_not_anyones_peers_and_not_a_person() -> None:
+    # Unattributed orders may be the doctor's own, so they cannot set the
+    # doctor's benchmark; they stay in the list only to reconcile totals.
+    spec = (
+        [("D1", SICU, "INAPPROPRIATE", "own")] * 5
+        + [("", SICU, "APPROPRIATE", "own")] * 2
+        + [("D2", WARD, "INAPPROPRIATE", "own")]
+        + [("D2", WARD, "APPROPRIATE", "own")] * 4
+    )
+    rows, order = _rows(spec)
+    assert rows["D1"].no_peer_events == 5
+    assert rows["D1"].expected == pytest.approx(1.0)  # 5 events at D2's 20%
+    nobody = rows[UNATTRIBUTED_DOCTOR_ID]
+    assert (nobody.scored, nobody.expected, nobody.above_expected) == (2, None, False)
+    assert order[-1] == UNATTRIBUTED_DOCTOR_ID
+
+
+def test_blank_unit_codes_are_not_treated_as_one_shared_unit() -> None:
+    # Two doctors with no unit code are not known to share a unit.
+    spec = (
+        [("D1", "", "INAPPROPRIATE", "own")] * 5
+        + [("D2", "", "APPROPRIATE", "own")] * 5
+        + [("D3", WARD, "INAPPROPRIATE", "own")]
+        + [("D3", WARD, "APPROPRIATE", "own")]
+    )
+    row = _rows(spec)[0]["D1"]
+    assert row.no_peer_events == 5
+    assert row.expected == pytest.approx(5 / 7)  # the other doctors' 1 of 7
+
+
+def test_no_label_file_reads_differently_from_no_labelled_event() -> None:
+    spec = [("D1", SICU, "INAPPROPRIATE", "own")]
+    unlabelled = _rows(spec)[0]["D1"]
+    labelled_elsewhere = _rows(spec, owner_labels={"zz": "APPROPRIATE"})[0]["D1"]
+    assert (unlabelled.owner_reviewed, unlabelled.owner_confirmed) == (None, None)
+    assert (labelled_elsewhere.owner_reviewed, labelled_elsewhere.owner_confirmed) == (
+        0,
+        0,
+    )
+    page = render_doctor_list_table((unlabelled, labelled_elsewhere), {})
+    assert "labels not supplied" in page
+    assert "none labelled" in page
+
+
+def test_the_trigger_cell_shows_the_range_not_only_the_mean() -> None:
+    # Two doctors with the same mean can differ widely in their lowest value.
+    row = DoctorListRow(
+        doctor_id="D1",
+        doctor_name="one",
+        role="",
+        department="",
+        scored=2,
+        inappropriate=0,
+        expected=0.0,
+        above_expected=False,
+        main_unit=SICU,
+        main_unit_count=2,
+        later_issued_scored=0,
+        later_issued_inappropriate=0,
+        lab=GroupLabStats(mean_hb=7.0, hb_order_n=2, hb_min=6.0, hb_max=8.0),
+    )
+    assert "Hb 7.0 g/dL (n=2; 6.0&ndash;8.0)" in render_doctor_list_table((row,), {})
+
+
+def test_the_fallback_rate_is_named_as_this_audit_not_the_hospital(
+    tmp_path: Path,
+) -> None:
+    # The run sees only the events in this report, often a sampled bundle.
+    spec = [("D1", "9999999", "INAPPROPRIATE", "own")] + [
+        ("D2", WARD, "APPROPRIATE", "own")
+    ] * 2
+    rows = build_doctor_list(_events(spec), _doctors(spec), _REGISTRY)
+    cell_page = render_doctor_list_table(rows, {})
+    assert "hospital" not in cell_page
+    assert "other doctors in this audit" in cell_page
+    assert "hospital rate" not in DOCTOR_LIST_CAVEAT
+    assert "all other doctors in this audit" in DOCTOR_LIST_CAVEAT
+
+
+def test_the_page_does_not_read_overlapping_ranges_as_no_difference(
+    tmp_path: Path,
+) -> None:
+    # Overlapping 95% ranges do not test a difference (40/100 vs 55/100
+    # overlap, yet differ at p = 0.03).
+    spec = [("D1", SICU, "INAPPROPRIATE", "own"), ("D2", SICU, "APPROPRIATE", "own")]
+    events, doctors = _events(spec), _doctors(spec)
+    result = build_rankings(
+        verdicts=events, reqno_to_doctor=doctors, dct_registry=_REGISTRY
+    )
+    page = write_rankings_html(
+        result,
+        tmp_path / "p.html",
+        verdict_source_label="test",
+        doctor_list=build_doctor_list(events, doctors, _REGISTRY),
+    ).read_text(encoding="utf-8")
+    assert "not a real difference" not in page
+    assert "uncertainty" in page

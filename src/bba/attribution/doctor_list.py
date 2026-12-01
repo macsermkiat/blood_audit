@@ -13,9 +13,11 @@ counter here:
   doctors ordering from the same unit, so "worked in SICU" and "orders
   unlike SICU peers" read differently. The doctor is left out of their own
   comparison: a doctor who places most of a unit's orders would otherwise
-  be compared mostly with themselves. A unit with no other orderer falls
-  back to the hospital rate of the other doctors, and the row says how many
-  events that covers.
+  be compared mostly with themselves. An event whose unit is unknown, or
+  whose unit had no other orderer, is compared with the rate of all other
+  doctors in this audit, and the row says how many events that covers.
+  Orders with no recorded doctor are nobody's peers, since they may be the
+  doctor's own; with no one to compare with, ``expected`` is left empty.
 - A later unit issued against an older order (``standing_order``) may have
   been decided by whoever was on duty; it is counted beside the doctor's
   rate, not in it.
@@ -40,7 +42,7 @@ from bba.attribution.lab_stats import (
     aggregate_doctor_lab_stats,
     missing_lab_audit_ids,
 )
-from bba.attribution.models import DoctorRecord, EventVerdict
+from bba.attribution.models import UNATTRIBUTED_DOCTOR_ID, DoctorRecord, EventVerdict
 from bba.attribution.order_doctor_map import attributed_doctor
 from bba.attribution.pipeline import _require_unique_audit_ids
 from bba.attribution.ranking import DEFAULT_MIN_ORDERS
@@ -69,17 +71,20 @@ class DoctorListRow(BaseModel):
     inappropriate: int = Field(ge=0)
     rate_ci_low: float | None = Field(default=None, ge=0.0, le=1.0)
     rate_ci_high: float | None = Field(default=None, ge=0.0, le=1.0)
-    expected: float = Field(ge=0.0)
+    expected: float | None = Field(default=None, ge=0.0)
+    """``None`` when there is no one to compare with: the unattributed
+    group, or a doctor who placed every attributed order in the audit."""
     no_peer_events: int = Field(default=0, ge=0)
-    """Events from units where no other doctor ordered; their expected share
-    uses the other doctors' hospital rate."""
+    """Events whose unit is unknown or had no other orderer; their expected
+    share uses the rate of all other doctors in this audit."""
     above_expected: bool
     main_unit: str
     main_unit_count: int = Field(ge=0)
     later_issued_scored: int = Field(ge=0)
     later_issued_inappropriate: int = Field(ge=0)
-    owner_reviewed: int = Field(ge=0)
-    owner_confirmed: int = Field(ge=0)
+    owner_reviewed: int | None = Field(default=None, ge=0)
+    """``None`` when no owner label file was supplied."""
+    owner_confirmed: int | None = Field(default=None, ge=0)
     lab: GroupLabStats = GroupLabStats()
 
     @property
@@ -87,8 +92,8 @@ class DoctorListRow(BaseModel):
         return self.inappropriate / self.scored if self.scored else None
 
     @property
-    def excess(self) -> float:
-        return self.inappropriate - self.expected
+    def excess(self) -> float | None:
+        return None if self.expected is None else self.inappropriate - self.expected
 
 
 def _placed_by_doctor(event: EventVerdict) -> bool:
@@ -110,23 +115,27 @@ def _tally(events: Sequence[EventVerdict]) -> _UnitTally:
 
 def _peer_expected(
     own: Sequence[EventVerdict], everyone: _UnitTally
-) -> tuple[float, int]:
+) -> tuple[float | None, int]:
     """Expected inappropriate events at the other doctors' rate per unit, and
-    how many of the doctor's events had no other doctor in their unit."""
+    how many of the doctor's events fell back to the rate of all other
+    doctors (unit unknown, or no other doctor in it). ``None`` when there is
+    no other doctor at all to fall back on."""
     all_scored, all_inapp = everyone
     own_scored, own_inapp = _tally(own)
-    peers_n = sum(all_scored.values()) - sum(own_scored.values())
-    peers_k = sum(all_inapp.values()) - sum(own_inapp.values())
-    hospital = peers_k / peers_n if peers_n else 0.0
-    expected, no_peer = 0.0, 0
+    expected, fallback = 0.0, 0
     for unit, n in own_scored.items():
         others = all_scored[unit] - n
-        if others:
+        if unit and others:
             expected += n * (all_inapp[unit] - own_inapp[unit]) / others
         else:
-            expected += n * hospital
-            no_peer += n
-    return expected, no_peer
+            fallback += n
+    if not fallback:
+        return expected, 0
+    peers_n = sum(all_scored.values()) - sum(own_scored.values())
+    if not peers_n:
+        return None, fallback
+    peers_k = sum(all_inapp.values()) - sum(own_inapp.values())
+    return expected + fallback * peers_k / peers_n, fallback
 
 
 def _row(
@@ -135,14 +144,22 @@ def _row(
     everyone: _UnitTally,
     record: DoctorRecord | None,
     lab: GroupLabStats,
-    owner_labels: Mapping[str, str],
+    owner_labels: Mapping[str, str] | None,
 ) -> DoctorListRow:
     placed = [e for e in events if _placed_by_doctor(e)]
     later = [e for e in events if not _placed_by_doctor(e)]
     flagged = [e for e in placed if e.verdict in INAPPROPRIATE]
-    reviewed = [owner_labels[e.audit_id] for e in flagged if e.audit_id in owner_labels]
+    reviewed = (
+        None
+        if owner_labels is None
+        else [owner_labels[e.audit_id] for e in flagged if e.audit_id in owner_labels]
+    )
     n, k = len(placed), len(flagged)
-    expected, no_peer = _peer_expected(placed, everyone)
+    expected, no_peer = (
+        (None, 0)
+        if doctor == UNATTRIBUTED_DOCTOR_ID
+        else _peer_expected(placed, everyone)
+    )
     ci = wilson_ci(k, n) if n else None
     unit, unit_count = top_unit(Counter(e.requesting_unit for e in placed))
     return DoctorListRow(
@@ -157,14 +174,17 @@ def _row(
         expected=expected,
         no_peer_events=no_peer,
         above_expected=ci is not None
+        and expected is not None
         and n >= MIN_EVENTS_TO_FLAG
         and ci.lower > expected / n,
         main_unit=unit,
         main_unit_count=unit_count,
         later_issued_scored=len(later),
         later_issued_inappropriate=sum(e.verdict in INAPPROPRIATE for e in later),
-        owner_reviewed=len(reviewed),
-        owner_confirmed=sum(label in INAPPROPRIATE for label in reviewed),
+        owner_reviewed=None if reviewed is None else len(reviewed),
+        owner_confirmed=None
+        if reviewed is None
+        else sum(label in INAPPROPRIATE for label in reviewed),
         lab=lab,
     )
 
@@ -181,8 +201,10 @@ def build_doctor_list(
 
     ``owner_labels`` maps audit_id to a clinician's verdict; the row counts
     how many of the doctor's inappropriate events carry one and how many the
-    clinician also called inappropriate. Ties break by inappropriate count,
-    then scored count (both descending), then doctor code. Fails loud on a
+    clinician also called inappropriate (``None`` leaves both empty). Rows
+    with no comparison (empty ``expected``) come last. Ties break by
+    inappropriate count, then scored count (both descending), then doctor
+    code. Fails loud on a
     repeated event, a verdict outside the scorecard vocabulary, or a lab
     source missing a scorable event, like :func:`build_rankings`.
     """
@@ -202,7 +224,13 @@ def build_doctor_list(
             )
     scored = [e for e in verdicts if e.verdict not in UNSCORED]
     placed = [e for e in scored if _placed_by_doctor(e)]
-    everyone = _tally(placed)
+    everyone = _tally(
+        [
+            e
+            for e in placed
+            if attributed_doctor(e, reqno_to_doctor) != UNATTRIBUTED_DOCTOR_ID
+        ]
+    )
     lab = (
         aggregate_doctor_lab_stats(placed, reqno_to_doctor, order_labs)
         if order_labs is not None
@@ -218,12 +246,19 @@ def build_doctor_list(
             everyone,
             dct_registry.get(doctor),
             lab.get(doctor, GroupLabStats()),
-            owner_labels or {},
+            owner_labels,
         )
         for doctor, events in by_doctor.items()
     ]
     return tuple(
         sorted(
-            rows, key=lambda r: (-r.excess, -r.inappropriate, -r.scored, r.doctor_id)
+            rows,
+            key=lambda r: (
+                r.excess is None,
+                -(r.excess or 0.0),
+                -r.inappropriate,
+                -r.scored,
+                r.doctor_id,
+            ),
         )
     )
