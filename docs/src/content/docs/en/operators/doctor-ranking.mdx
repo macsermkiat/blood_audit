@@ -24,6 +24,8 @@ The two files join on `audit_id`. The model verdict replaces a deterministic ver
 
 Each component writes `<component>_doctor_list.csv`, `<component>_department_ranking.csv`, and `<component>_doctor_rankings.html` under `BBA_PILOT_WORK_DIR`.
 
+The HTML page holds the same text in English and Thai. Use the button at the top right to change the language. The browser remembers your choice.
+
 `report.csv` must have the `linked_order_rfrlct` and `linkage_rule` columns. A report without them fails the script. Rerun `run_pipeline.py` to produce one.
 
 Two inputs are optional:

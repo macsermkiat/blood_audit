@@ -24,6 +24,8 @@ uv run python scripts/pilot/rank_merged.py platelet
 
 แต่ละผลิตภัณฑ์เขียน `<component>_doctor_list.csv`, `<component>_department_ranking.csv` และ `<component>_doctor_rankings.html` ใต้ `BBA_PILOT_WORK_DIR`
 
+หน้า HTML มีเนื้อหาเดียวกันทั้งภาษาอังกฤษและภาษาไทย กดปุ่มมุมขวาบนเพื่อสลับภาษา เบราว์เซอร์จะจำภาษาที่เลือกไว้
+
 `report.csv` ต้องมีคอลัมน์ `linked_order_rfrlct` และ `linkage_rule` ถ้าไม่มี สคริปต์จะหยุด ให้รัน `run_pipeline.py` ใหม่เพื่อสร้างรายงานที่มีคอลัมน์ครบ
 
 ตัวแปรที่ไม่บังคับมีสองตัว:

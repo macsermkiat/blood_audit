@@ -13,7 +13,20 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from bba.attribution.csv_support import format_cell
-from bba.attribution.doctor_list import MIN_EVENTS_TO_FLAG, DoctorListRow
+from bba.attribution.doctor_list import DoctorListRow
+from bba.attribution.page_text import (
+    DOCTOR_LIST_HEADERS,
+    LABELS_NOT_SUPPLIED,
+    NO,
+    NO_COMPARISON,
+    NONE_LABELLED,
+    UNKNOWN_UNIT,
+    YES,
+    Bilingual,
+    bi,
+    expected_with_fallback,
+    of,
+)
 from bba.report_generator.csv_writer import CSV_ENCODING, CSV_NEWLINE
 
 _Column = tuple[str, Callable[[DoctorListRow], object]]
@@ -59,40 +72,12 @@ def write_doctor_list_csv(rows: Sequence[DoctorListRow], path: Path) -> Path:
     return path
 
 
-DOCTOR_LIST_CAVEAT = (
-    "Ordering doctors: every doctor credited with a scored event, sorted by "
-    "excess inappropriate events (inappropriate minus expected), not ranked. "
-    "A doctor is the person who entered the linked order (BDVST.DCTREQ); a "
-    "supervising doctor's decision is not in the data. Events, Inappropriate "
-    "and the rate count only orders the doctor placed (their own order, or a "
-    "new order placed between two issues). A later unit issued against the "
-    "doctor's older order is listed separately and kept out of the rate, "
-    "because whoever was on duty at issue may have decided it; the "
-    "department table still counts those events. Expected is how many "
-    "inappropriate events the doctor would have at the rate of the other "
-    "doctors ordering from the same requesting units; the doctor is left out "
-    "of their own comparison. Where the unit is unknown or no other doctor "
-    "ordered from it, the rate of all other doctors in this audit is used "
-    "(only the events in this report, not the whole hospital), and the "
-    "Expected cell says for how many events. Orders with no recorded doctor "
-    "are listed for the totals but are nobody's peers, since they may be the "
-    "doctor's own; where there is no one to compare with, Expected and "
-    f"Excess are empty. 'Above expected' is marked only with at least "
-    f"{MIN_EVENTS_TO_FLAG} events and when the low end of the 95% range is "
-    "above that expected rate. The 95% range treats events as independent; "
-    "several events from one patient are linked, so the true range is wider. "
-    "Owner-confirmed: of the doctor's inappropriate events a clinician has "
-    "labelled, how many the clinician also judged inappropriate; labels on "
-    "other events are not counted here. 'Labels not supplied' means the run "
-    "had no owner label file; 'none labelled' means the file has no label "
-    "for any of this doctor's inappropriate events."
-)
-
-
 def _unit_name(code: str, unit_labels: Mapping[str, str]) -> str:
+    """Escaped unit code plus the owner's label, when one was supplied."""
+    if not code:
+        return bi(UNKNOWN_UNIT)
     label = unit_labels.get(code, "")
-    name = code or "unknown"
-    return f"{name} {label}" if label else name
+    return html.escape(f"{code} {label}" if label else code)
 
 
 def _rate_cell(row: DoctorListRow) -> str:
@@ -119,13 +104,10 @@ def _trigger_cell(row: DoctorListRow) -> str:
 
 def _expected_cell(row: DoctorListRow) -> str:
     if row.expected is None:
-        return "&mdash; (no other doctor to compare with)"
+        return bi(NO_COMPARISON)
     if row.no_peer_events == 0:
         return f"{row.expected:.1f}"
-    return (
-        f"{row.expected:.1f} ({row.no_peer_events} vs other doctors in this audit: "
-        "unit unknown or no other doctor in it)"
-    )
+    return bi(expected_with_fallback(f"{row.expected:.1f}", row.no_peer_events))
 
 
 def _excess_cell(row: DoctorListRow) -> str:
@@ -133,31 +115,30 @@ def _excess_cell(row: DoctorListRow) -> str:
 
 
 def _owner_cell(row: DoctorListRow) -> str:
-    if row.owner_reviewed is None:
-        return "labels not supplied"
+    if row.owner_reviewed is None or row.owner_confirmed is None:
+        return bi(LABELS_NOT_SUPPLIED)
     if row.owner_reviewed == 0:
-        return "none labelled"
-    return f"{row.owner_confirmed} of {row.owner_reviewed}"
+        return bi(NONE_LABELLED)
+    return bi(of(row.owner_confirmed, row.owner_reviewed))
+
+
+def _header(cells: tuple[tuple[Bilingual, bool], ...]) -> str:
+    return "".join(
+        f'<th class="num">{bi(text)}</th>' if numeric else f"<th>{bi(text)}</th>"
+        for text, numeric in cells
+    )
 
 
 def render_doctor_list_table(
     rows: Sequence[DoctorListRow], unit_labels: Mapping[str, str]
 ) -> str:
-    header = (
-        "<th>Code</th><th>Name</th><th>Role</th><th>Department</th>"
-        "<th>Main unit (events)</th>"
-        '<th class="num">Events</th><th class="num">Inappropriate</th>'
-        '<th class="num">Rate (95% range)</th><th class="num">Expected</th>'
-        '<th class="num">Excess</th><th>Above expected</th>'
-        '<th class="num">Later units on their order (inappropriate of scored)</th>'
-        "<th>Owner-confirmed</th><th>Mean pre-transfusion value (n; range)</th>"
-    )
+    header = _header(DOCTOR_LIST_HEADERS)
     body = []
     for row in rows:
         css = ' class="flagged"' if row.above_expected else ""
         unit = (
-            f"{html.escape(_unit_name(row.main_unit, unit_labels))} "
-            f"({row.main_unit_count} of {row.scored})"
+            f"{_unit_name(row.main_unit, unit_labels)} "
+            f"({bi(of(row.main_unit_count, row.scored))})"
             if row.scored
             else "&mdash;"
         )
@@ -173,8 +154,9 @@ def render_doctor_list_table(
             f'<td class="num">{_rate_cell(row)}</td>'
             f'<td class="num">{_expected_cell(row)}</td>'
             f'<td class="num">{_excess_cell(row)}</td>'
-            f"<td>{'yes' if row.above_expected else 'no'}</td>"
-            f'<td class="num">{row.later_issued_inappropriate} of {row.later_issued_scored}</td>'
+            f"<td>{bi(YES if row.above_expected else NO)}</td>"
+            f'<td class="num">'
+            f"{bi(of(row.later_issued_inappropriate, row.later_issued_scored))}</td>"
             f"<td>{_owner_cell(row)}</td>"
             f"<td>{_trigger_cell(row)}</td>"
             "</tr>"

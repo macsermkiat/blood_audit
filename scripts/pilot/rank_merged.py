@@ -49,6 +49,7 @@ from bba.attribution import (
     write_rankings_html,
 )
 from bba.attribution.models import LinkageRule
+from bba.attribution.page_text import COMPONENT_TH, Bilingual
 
 WORK = Path(os.environ.get("BBA_PILOT_WORK_DIR", "/tmp/bba_mini"))
 _BLOODBANK = Path(__file__).resolve().parents[2].parent / "Bloodbank" / "data"
@@ -203,28 +204,55 @@ def merged_verdicts(work: Path, component: str) -> tuple[EventVerdict, ...]:
     return tuple(out)
 
 
-def _model_decided_sentence(verdicts: tuple[EventVerdict, ...]) -> str:
+def _model_decided_sentence(verdicts: tuple[EventVerdict, ...]) -> Bilingual:
     """How many inappropriate verdicts the LLM leg decided. It is true of
     every department alike, so it belongs on the page, not in a column."""
     flagged = [v for v in verdicts if v.verdict in INAPPROPRIATE]
     model = sum(v.model_decided for v in flagged)
-    return (
+    rules = len(flagged) - model
+    return Bilingual(
         f"{model} of {len(flagged)} inappropriate verdicts are the LLM leg's "
         "judgement on events the rules could not settle; the other "
-        f"{len(flagged) - model} were decided by the rules alone"
+        f"{rules} were decided by the rules alone",
+        f"ผลไม่เหมาะสมทั้งหมด {len(flagged)} รายการ มาจากโมเดล {model} รายการ"
+        f"ในรายที่กฎตัดสินไม่ได้ อีก {rules} รายการกฎตัดสินเอง",
     )
 
 
 def _owner_label_note(
     owner_labels: Mapping[str, str] | None, verdicts: tuple[EventVerdict, ...]
-) -> str:
+) -> Bilingual:
     """Whether owner labels were supplied and how many match. On the page,
     because a file keyed by the wrong id would otherwise read as a review
     that found nothing."""
     if owner_labels is None:
-        return "owner labels: not supplied"
+        return Bilingual(
+            "owner labels: not supplied", "ส่วนไฟล์ label ของผู้ทบทวน รอบนี้ไม่ได้ใส่มา"
+        )
     matched = len(set(owner_labels) & {v.audit_id for v in verdicts})
-    return f"owner labels: {len(owner_labels)} in file, {matched} match these events"
+    return Bilingual(
+        f"owner labels: {len(owner_labels)} in file, {matched} match these events",
+        f"ส่วนไฟล์ label ของผู้ทบทวนมี {len(owner_labels)} รายการ "
+        f"ตรงกับ event ในหน้านี้ {matched} รายการ",
+    )
+
+
+def _source_label(
+    total: int,
+    component: str,
+    verdicts: tuple[EventVerdict, ...],
+    owner_labels: Mapping[str, str] | None,
+) -> Bilingual:
+    model = _model_decided_sentence(verdicts)
+    owner = _owner_label_note(owner_labels, verdicts)
+    return Bilingual(
+        f"{total} scored {component} issue events; deterministic verdicts with "
+        "the LLM leg's final verdict where it ran; each event credited to the "
+        f"doctor of its linked order; {model.en}; {owner.en}",
+        f"event {COMPONENT_TH.get(component, component)}ที่ประเมินได้ {total} รายการ "
+        "ผลประเมินมาจากกฎ ส่วนรายที่ส่งให้โมเดลใช้ผลสุดท้ายของโมเดล "
+        f"{model.th} แต่ละ event นับให้แพทย์เจ้าของใบสั่งที่ผูกไว้ {owner.th}",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -272,14 +300,13 @@ def main(argv: list[str] | None = None) -> int:
     html = write_rankings_html(
         result,
         WORK / f"{component}_doctor_rankings.html",
-        verdict_source_label=(
-            f"{result.totals.total} scored {component} issue events; deterministic "
-            "verdicts with the LLM leg's final verdict where it ran; each event "
-            "credited to the doctor of its linked order; "
-            f"{_model_decided_sentence(verdicts)}; "
-            f"{_owner_label_note(owner_labels, verdicts)}"
+        verdict_source_label=_source_label(
+            result.totals.total, component, verdicts, owner_labels
         ),
-        title="Blood-order appropriateness: ordering doctors and departments",
+        title=Bilingual(
+            "Blood-order appropriateness: ordering doctors and departments",
+            "ความเหมาะสมของการสั่งเลือด: แพทย์ผู้สั่งและแผนก",
+        ),
         unit_labels=unit_labels,
         doctor_list=doctor_list,
     )

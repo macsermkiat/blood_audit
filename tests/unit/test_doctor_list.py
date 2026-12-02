@@ -24,10 +24,8 @@ from bba.attribution import (
 )
 from bba.attribution.bucket_context import aggregate_department_bucket_context
 from bba.attribution.doctor_list import DoctorListRow
-from bba.attribution.doctor_list_outputs import (
-    DOCTOR_LIST_CAVEAT,
-    render_doctor_list_table,
-)
+from bba.attribution.doctor_list_outputs import render_doctor_list_table
+from bba.attribution.page_text import DOCTOR_LIST_NOTES, Bilingual
 from bba.attribution.lab_stats import GroupLabStats
 from bba.attribution.models import UNATTRIBUTED_DOCTOR_ID
 
@@ -256,9 +254,9 @@ def test_the_page_lists_doctors_unranked_with_the_reason_and_escaped_names(
         unit_labels={SICU: "SICU"},
         doctor_list=doctor_list,
     ).read_text(encoding="utf-8")
-    doctor_section = page.split("<h2>Ordering doctors</h2>")[1].split("<h2>Top")[0]
-    assert "<th>Rank</th>" not in doctor_section
-    assert "not ranked" in doctor_section
+    doctor_section = page.split(">Ordering doctors</span>")[1].split(">Top ")[0]
+    assert ">Rank</span>" not in doctor_section
+    assert "does not give rank numbers" in doctor_section
     assert "&lt;b&gt;one&lt;/b&gt;" in doctor_section and "<b>one</b>" not in page
     assert "6705201 SICU 3; 1 from 1 other unit" in page
 
@@ -470,8 +468,9 @@ def test_the_fallback_rate_is_named_as_this_audit_not_the_hospital(
     cell_page = render_doctor_list_table(rows, {})
     assert "hospital" not in cell_page
     assert "other doctors in this audit" in cell_page
-    assert "hospital rate" not in DOCTOR_LIST_CAVEAT
-    assert "all other doctors in this audit" in DOCTOR_LIST_CAVEAT
+    notes_en = " ".join(note.en for note in DOCTOR_LIST_NOTES)
+    assert "hospital rate" not in notes_en
+    assert "all other doctors in this audit" in notes_en
 
 
 def test_the_page_does_not_read_overlapping_ranges_as_no_difference(
@@ -492,3 +491,42 @@ def test_the_page_does_not_read_overlapping_ranges_as_no_difference(
     ).read_text(encoding="utf-8")
     assert "not a real difference" not in page
     assert "uncertainty" in page
+
+
+def _two_doctor_page(tmp_path: Path, label: Bilingual | str) -> str:
+    spec = [("D1", SICU, "INAPPROPRIATE", "own"), ("D2", SICU, "APPROPRIATE", "own")]
+    events, doctors = _events(spec), _doctors(spec)
+    result = build_rankings(
+        verdicts=events, reqno_to_doctor=doctors, dct_registry=_REGISTRY
+    )
+    return write_rankings_html(
+        result,
+        tmp_path / "p.html",
+        verdict_source_label=label,
+        doctor_list=build_doctor_list(events, doctors, _REGISTRY),
+    ).read_text(encoding="utf-8")
+
+
+def test_every_sentence_on_the_page_has_an_english_and_a_thai_version(
+    tmp_path: Path,
+) -> None:
+    # The language button hides one language; a sentence in one language only
+    # would vanish for the reader of the other.
+    page = _two_doctor_page(tmp_path, Bilingual("source", "ที่มา"))
+    assert page.count('class="i18n" lang="en"') == page.count('class="i18n" lang="th"')
+    assert page.count('class="i18n" lang="en"') > 20
+    assert 'data-lang="en"' in page and 'data-lang="th"' in page
+    assert "วิธีอ่านรายชื่อแพทย์" in page and "How to read the doctor list" in page
+    assert "ที่มาของผลประเมิน: ที่มา" in page
+
+
+def test_both_language_versions_of_the_label_are_escaped(tmp_path: Path) -> None:
+    page = _two_doctor_page(tmp_path, Bilingual("<b>en</b>", "<b>ไทย</b>"))
+    assert "<b>" not in page
+    assert "&lt;b&gt;en&lt;/b&gt;" in page and "&lt;b&gt;ไทย&lt;/b&gt;" in page
+
+
+def test_a_plain_label_shows_in_both_languages(tmp_path: Path) -> None:
+    # rank_doctors.py still passes an English-only string.
+    page = _two_doctor_page(tmp_path, "pilot label")
+    assert page.count("pilot label") == 2
