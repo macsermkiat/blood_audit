@@ -205,18 +205,6 @@ def test_a_doctor_well_above_their_units_is_flagged() -> None:
     assert rows["D2"].above_expected is False
 
 
-def test_owner_review_counts_only_the_doctors_inappropriate_events() -> None:
-    spec = [
-        ("D1", SICU, "INAPPROPRIATE", "own"),  # a0: owner agrees
-        ("D1", SICU, "INAPPROPRIATE", "own"),  # a1: owner disagrees
-        ("D1", SICU, "INAPPROPRIATE", "own"),  # a2: not reviewed
-        ("D1", SICU, "APPROPRIATE", "own"),  # a3: labelled, but not a finding
-    ]
-    labels = {"a0": "INAPPROPRIATE", "a1": "APPROPRIATE", "a3": "APPROPRIATE"}
-    row = _rows(spec, owner_labels=labels)[0]["D1"]
-    assert (row.owner_reviewed, row.owner_confirmed) == (2, 1)
-
-
 def test_department_units_show_the_main_unit_and_the_rest() -> None:
     # "SICU 8 of 14" alone reads as if the other 6 do not exist.
     spec = [("D1", SICU, "INAPPROPRIATE", "own")] * 3 + [
@@ -423,20 +411,6 @@ def test_blank_unit_codes_are_not_treated_as_one_shared_unit() -> None:
     assert row.expected == pytest.approx(5 / 7)  # the other doctors' 1 of 7
 
 
-def test_no_label_file_reads_differently_from_no_labelled_event() -> None:
-    spec = [("D1", SICU, "INAPPROPRIATE", "own")]
-    unlabelled = _rows(spec)[0]["D1"]
-    labelled_elsewhere = _rows(spec, owner_labels={"zz": "APPROPRIATE"})[0]["D1"]
-    assert (unlabelled.owner_reviewed, unlabelled.owner_confirmed) == (None, None)
-    assert (labelled_elsewhere.owner_reviewed, labelled_elsewhere.owner_confirmed) == (
-        0,
-        0,
-    )
-    page = render_doctor_list_table((unlabelled, labelled_elsewhere), {})
-    assert "labels not supplied" in page
-    assert "none labelled" in page
-
-
 def test_the_trigger_cell_shows_the_range_not_only_the_mean() -> None:
     # Two doctors with the same mean can differ widely in their lowest value.
     row = DoctorListRow(
@@ -530,3 +504,10 @@ def test_a_plain_label_shows_in_both_languages(tmp_path: Path) -> None:
     # rank_doctors.py still passes an English-only string.
     page = _two_doctor_page(tmp_path, "pilot label")
     assert page.count("pilot label") == 2
+
+
+def test_the_page_has_no_owner_confirmed_column(tmp_path: Path) -> None:
+    # No clinician labels exist for the ranking (owner, 2026-12-02); an empty
+    # column would read as a review that found nothing.
+    page = _two_doctor_page(tmp_path, "source")
+    assert "Owner-confirmed" not in page and "labels not supplied" not in page

@@ -16,10 +16,8 @@ from bba.attribution.csv_support import format_cell
 from bba.attribution.doctor_list import DoctorListRow
 from bba.attribution.page_text import (
     DOCTOR_LIST_HEADERS,
-    LABELS_NOT_SUPPLIED,
     NO,
     NO_COMPARISON,
-    NONE_LABELLED,
     UNKNOWN_UNIT,
     YES,
     Bilingual,
@@ -49,8 +47,6 @@ DOCTOR_LIST_COLUMNS: tuple[_Column, ...] = (
     ("main_unit_count", lambda r: r.main_unit_count),
     ("later_issued_scored", lambda r: r.later_issued_scored),
     ("later_issued_inappropriate", lambda r: r.later_issued_inappropriate),
-    ("owner_reviewed", lambda r: r.owner_reviewed),
-    ("owner_confirmed", lambda r: r.owner_confirmed),
     ("mean_hb_g_dl", lambda r: r.lab.mean_hb),
     ("hb_order_n", lambda r: r.lab.hb_order_n),
     ("hb_min_g_dl", lambda r: r.lab.hb_min),
@@ -114,14 +110,6 @@ def _excess_cell(row: DoctorListRow) -> str:
     return "&mdash;" if row.excess is None else f"{row.excess:+.1f}"
 
 
-def _owner_cell(row: DoctorListRow) -> str:
-    if row.owner_reviewed is None or row.owner_confirmed is None:
-        return bi(LABELS_NOT_SUPPLIED)
-    if row.owner_reviewed == 0:
-        return bi(NONE_LABELLED)
-    return bi(of(row.owner_confirmed, row.owner_reviewed))
-
-
 def _header(cells: tuple[tuple[Bilingual, bool], ...]) -> str:
     return "".join(
         f'<th class="num">{bi(text)}</th>' if numeric else f"<th>{bi(text)}</th>"
@@ -157,7 +145,6 @@ def render_doctor_list_table(
             f"<td>{bi(YES if row.above_expected else NO)}</td>"
             f'<td class="num">'
             f"{bi(of(row.later_issued_inappropriate, row.later_issued_scored))}</td>"
-            f"<td>{_owner_cell(row)}</td>"
             f"<td>{_trigger_cell(row)}</td>"
             "</tr>"
         )

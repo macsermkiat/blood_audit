@@ -22,9 +22,6 @@ unranked; see :mod:`bba.attribution.doctor_list`),
 ``BBA_UNIT_LABELS_CSV`` optionally names an owner-written CSV (columns
 ``unit,label``) that labels requesting-unit codes on the HTML page, e.g.
 ``6705201,SICU``; the export carries no location-name table.
-``BBA_OWNER_LABELS_CSV`` optionally names the owner's per-event labels
-(columns ``audit_id,owner_label``); the doctor list counts how many of each
-doctor's inappropriate events the owner reviewed and confirmed.
 """
 
 from __future__ import annotations
@@ -33,7 +30,6 @@ import csv
 import json
 import os
 import sys
-from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
@@ -59,7 +55,6 @@ BDVST_CSV = Path(
 )
 DCT_CSV = Path(os.environ.get("BBA_DCT_CSV", str(_BLOODBANK / "raw" / "DCT.csv")))
 UNIT_LABELS_CSV = os.environ.get("BBA_UNIT_LABELS_CSV", "")
-OWNER_LABELS_CSV = os.environ.get("BBA_OWNER_LABELS_CSV", "")
 COMPONENTS = ("red_cell", "platelet")
 # Deterministic verdicts the LLM leg is dispatched from; every other verdict is
 # a deterministic terminal.
@@ -68,17 +63,6 @@ INAPPROPRIATE = frozenset({"INAPPROPRIATE", "PREOP_OVER_RESERVATION"})
 # Event-level columns the ranking needs beyond the verdict: the requesting
 # unit (added in #289) and how the event found its credited order.
 _EVENT_COLUMNS = ("linked_order_rfrlct", "linkage_rule")
-OWNER_LABEL_VALUES = frozenset(
-    {
-        "APPROPRIATE",
-        "INAPPROPRIATE",
-        "PREOP_OVER_RESERVATION",
-        "NEEDS_REVIEW",
-        "INSUFFICIENT_EVIDENCE",
-        "RETURNED_NOT_TRANSFUSED",
-        "PERIOP_TRANSFUSION_EXEMPT",
-    }
-)
 
 
 def _report_rows_by_audit_id(path: Path) -> dict[str, dict[str, str]]:
@@ -126,27 +110,6 @@ def load_unit_labels(path: Path) -> dict[str, str]:
             if unit in labels:
                 raise ValueError(f"{path} lists unit {unit} twice")
             labels[unit] = row["label"].strip()
-    return labels
-
-
-def load_owner_labels(path: Path) -> dict[str, str]:
-    """audit_id -> the owner's verdict. A repeated audit_id or an unknown
-    label fails loud: a typo would silently count as unconfirmed."""
-    labels: dict[str, str] = {}
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        reader = csv.DictReader(f)
-        if not {"audit_id", "owner_label"} <= set(reader.fieldnames or ()):
-            raise ValueError(f"{path} needs columns audit_id,owner_label")
-        for line, row in enumerate(reader, start=2):
-            audit_id = (row["audit_id"] or "").strip()
-            label = (row["owner_label"] or "").strip()
-            if not audit_id:
-                raise ValueError(f"{path} line {line}: no audit_id")
-            if label not in OWNER_LABEL_VALUES:
-                raise ValueError(f"{path} line {line}: unknown owner_label {label!r}")
-            if audit_id in labels:
-                raise ValueError(f"{path} line {line}: audit_id labelled twice")
-            labels[audit_id] = label
     return labels
 
 
@@ -219,39 +182,19 @@ def _model_decided_sentence(verdicts: tuple[EventVerdict, ...]) -> Bilingual:
     )
 
 
-def _owner_label_note(
-    owner_labels: Mapping[str, str] | None, verdicts: tuple[EventVerdict, ...]
-) -> Bilingual:
-    """Whether owner labels were supplied and how many match. On the page,
-    because a file keyed by the wrong id would otherwise read as a review
-    that found nothing."""
-    if owner_labels is None:
-        return Bilingual(
-            "owner labels: not supplied", "ส่วนไฟล์ label ของผู้ทบทวน รอบนี้ไม่ได้ใส่มา"
-        )
-    matched = len(set(owner_labels) & {v.audit_id for v in verdicts})
-    return Bilingual(
-        f"owner labels: {len(owner_labels)} in file, {matched} match these events",
-        f"ส่วนไฟล์ label ของผู้ทบทวนมี {len(owner_labels)} รายการ "
-        f"ตรงกับ event ในหน้านี้ {matched} รายการ",
-    )
-
-
 def _source_label(
     total: int,
     component: str,
     verdicts: tuple[EventVerdict, ...],
-    owner_labels: Mapping[str, str] | None,
 ) -> Bilingual:
     model = _model_decided_sentence(verdicts)
-    owner = _owner_label_note(owner_labels, verdicts)
     return Bilingual(
         f"{total} scored {component} issue events; deterministic verdicts with "
         "the LLM leg's final verdict where it ran; each event credited to the "
-        f"doctor of its linked order; {model.en}; {owner.en}",
+        f"doctor of its linked order; {model.en}",
         f"event {COMPONENT_TH.get(component, component)}ที่ประเมินได้ {total} รายการ "
         "ผลประเมินมาจากกฎ ส่วนรายที่ส่งให้โมเดลใช้ผลสุดท้ายของโมเดล "
-        f"{model.th} แต่ละ event นับให้แพทย์เจ้าของใบสั่งที่ผูกไว้ {owner.th}",
+        f"{model.th} แต่ละ event นับให้แพทย์เจ้าของใบสั่งที่ผูกไว้",
     )
 
 
@@ -269,12 +212,9 @@ def main(argv: list[str] | None = None) -> int:
     if not verdicts:
         print(f"no {component} events in {WORK / 'report.csv'}", file=sys.stderr)
         return 1
-    # Both optional label files are checked before the first write, so a
+    # The optional label file is checked before the first write, so a
     # rejected file cannot leave new CSVs beside last run's page.
     unit_labels = load_unit_labels(Path(UNIT_LABELS_CSV)) if UNIT_LABELS_CSV else None
-    owner_labels = (
-        load_owner_labels(Path(OWNER_LABELS_CSV)) if OWNER_LABELS_CSV else None
-    )
     reqno_to_doctor = load_reqno_to_doctor(BDVST_CSV)
     dct_registry = load_dct_registry(DCT_CSV)
     order_labs = load_order_labs(WORK / "report.csv")
@@ -289,7 +229,6 @@ def main(argv: list[str] | None = None) -> int:
         reqno_to_doctor,
         dct_registry,
         order_labs=order_labs,
-        owner_labels=owner_labels,
     )
     doctor_csv = write_doctor_list_csv(
         doctor_list, WORK / f"{component}_doctor_list.csv"
@@ -300,9 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     html = write_rankings_html(
         result,
         WORK / f"{component}_doctor_rankings.html",
-        verdict_source_label=_source_label(
-            result.totals.total, component, verdicts, owner_labels
-        ),
+        verdict_source_label=_source_label(result.totals.total, component, verdicts),
         title=Bilingual(
             "Blood-order appropriateness: ordering doctors and departments",
             "ความเหมาะสมของการสั่งเลือด: แพทย์ผู้สั่งและแผนก",
@@ -318,11 +255,6 @@ def main(argv: list[str] | None = None) -> int:
         f"unresolved {t.unresolved}); returned {t.returned_not_transfused}, "
         f"periop exempt {t.periop_transfusion_exempt}"
     )
-    if owner_labels is not None:
-        matched = len(set(owner_labels) & {v.audit_id for v in verdicts})
-        print(
-            f"  owner labels: {len(owner_labels)} in file, {matched} match {component} events here"
-        )
     print(f"  {doctor_csv}\n  {dept_csv}\n  {html}")
     stale = WORK / f"{component}_doctor_ranking.csv"
     if stale.exists():

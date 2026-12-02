@@ -326,7 +326,6 @@ DOCTOR_LIST_HEADERS: tuple[tuple[Bilingual, bool], ...] = (
         ),
         True,
     ),
-    (Bilingual("Owner-confirmed", "ผู้ทบทวนยืนยัน"), False),
     (
         Bilingual("Mean pre-transfusion value (n; range)", "ค่าเฉลี่ยก่อนให้เลือด (n; ช่วง)"),
         False,
@@ -336,8 +335,6 @@ DOCTOR_LIST_HEADERS: tuple[tuple[Bilingual, bool], ...] = (
 NO_COMPARISON = Bilingual(
     "&mdash; (no other doctor to compare with)", "&mdash; (ไม่มีแพทย์คนอื่นให้เทียบ)"
 )
-LABELS_NOT_SUPPLIED = Bilingual("labels not supplied", "ไม่ได้ใส่ไฟล์ label")
-NONE_LABELLED = Bilingual("none labelled", "ยังไม่มี label")
 
 
 def expected_with_fallback(expected: str, events: int) -> Bilingual:
@@ -415,22 +412,6 @@ DOCTOR_LIST_NOTES: tuple[Bilingual, ...] = (
         "patient are linked. Thus the true range is wider.",
         "ช่วง 95% คิดเหมือนทุก event เป็นอิสระต่อกัน ทั้งที่ event "
         "หลายรายการของผู้ป่วยคนเดียวกันเกี่ยวข้องกัน ช่วงจริงจึงกว้างกว่านี้",
-    ),
-    Bilingual(
-        "Owner-confirmed shows, of the doctor's inappropriate events with a "
-        "clinician label, how many the clinician also judged inappropriate. Labels "
-        "on other events are not counted here.",
-        "ช่อง 'ผู้ทบทวนยืนยัน' บอกว่า ในบรรดา event ไม่เหมาะสมของแพทย์ที่ผู้ทบทวน"
-        "ติด label ไว้ มีกี่รายการที่ผู้ทบทวนเห็นว่าไม่เหมาะสมเหมือนกัน "
-        "label ของ event อื่นไม่นับในช่องนี้",
-    ),
-    Bilingual(
-        "'Labels not supplied' means that the run had no owner label file. 'None "
-        "labelled' means that the file has no label for the doctor's inappropriate "
-        "events.",
-        "'ไม่ได้ใส่ไฟล์ label' หมายถึงรอบนี้ไม่มีไฟล์ label ของผู้ทบทวน "
-        "ส่วน 'ยังไม่มี label' หมายถึงในไฟล์ไม่มี label ของ event "
-        "ไม่เหมาะสมของแพทย์คนนี้เลย",
     ),
 )
 
