@@ -17,6 +17,7 @@ collapse (Unresolved = NEEDS_REVIEW + INSUFFICIENT_EVIDENCE, per PRD
 from __future__ import annotations
 
 import csv
+import io
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
@@ -969,7 +970,10 @@ class TestWriteRankingCsv:
             "periop_transfusion_exempt,bucket,"
             "bucket_count,bucket_rate,"
             "meets_min_orders,mean_hb_g_dl,hb_order_n,hb_min_g_dl,hb_max_g_dl,"
-            "mean_platelet_k_ul,platelet_order_n,platelet_min_k_ul,platelet_max_k_ul"
+            "mean_platelet_k_ul,platelet_order_n,platelet_min_k_ul,platelet_max_k_ul,"
+            "bucket_rate_ci_low,bucket_rate_ci_high,"
+            "bucket_top_unit,bucket_top_unit_count,"
+            "bucket_other_unit_events,bucket_other_unit_count"
         )
         assert lines[1].startswith("1,302389,")
         assert "\r\n" not in text
@@ -991,8 +995,11 @@ class TestWriteRankingCsv:
                 "rank,group_id,group_name,total_orders,appropriate,inappropriate,"
                 "unresolved,bucket,bucket_count,bucket_rate,meets_min_orders,"
                 "mean_hb_g_dl,hb_order_n,hb_min_g_dl,hb_max_g_dl,"
-                "mean_platelet_k_ul,platelet_order_n,platelet_min_k_ul,platelet_max_k_ul\n"
-                "1,302389,\u0e1e\u0e0d.\u0e2a***** \u0e27*****,6,2,3,1,inappropriate,3,0.5,true,,0,,,,0,,\n"
+                "mean_platelet_k_ul,platelet_order_n,platelet_min_k_ul,platelet_max_k_ul,"
+                "bucket_rate_ci_low,bucket_rate_ci_high,"
+                "bucket_top_unit,bucket_top_unit_count,"
+                "bucket_other_unit_events,bucket_other_unit_count\n"
+                "1,302389,\u0e1e\u0e0d.\u0e2a***** \u0e27*****,6,2,3,1,inappropriate,3,0.5,true,,0,,,,0,,,,,,0,0,0\n"
             ).encode()
         )
 
@@ -1565,14 +1572,33 @@ class TestMeanHbOutput:
         out = write_ranking_csv(result.doctors.rows, tmp_path / "doctors.csv")
         text = out.read_text(encoding="utf-8")
         lines = text.splitlines()
-        assert lines[0].endswith(
-            ",mean_hb_g_dl,hb_order_n,hb_min_g_dl,hb_max_g_dl,"
-            "mean_platelet_k_ul,platelet_order_n,platelet_min_k_ul,platelet_max_k_ul"
-        )
+        header = lines[0].split(",")
+        mean_cols = [
+            "mean_hb_g_dl",
+            "hb_order_n",
+            "hb_min_g_dl",
+            "hb_max_g_dl",
+            "mean_platelet_k_ul",
+            "platelet_order_n",
+            "platelet_min_k_ul",
+            "platelet_max_k_ul",
+        ]
+        start = header.index("mean_hb_g_dl")
+        assert header[start : start + len(mean_cols)] == mean_cols
         d1_line = next(line for line in lines[1:] if line.split(",")[1] == "d1")
         # d1 Hb mean is 9.0 over 2 orders (range 8.0-10.0); no platelet
         # orders -> empty mean, 0, empty range.
-        assert d1_line.endswith(",9.0,2,8.0,10.0,,0,,")
+        d1 = d1_line.split(",")
+        assert d1[start : start + len(mean_cols)] == [
+            "9.0",
+            "2",
+            "8.0",
+            "10.0",
+            "",
+            "0",
+            "",
+            "",
+        ]
 
     def test_html_renders_mean_with_n_and_emdash_and_caveat(
         self, tmp_path: Path
@@ -1771,10 +1797,20 @@ class TestMeanPlateletIntegration:
         csv_out = write_ranking_csv(result.doctors.rows, tmp_path / "d.csv").read_text(
             encoding="utf-8"
         )
-        # Every data row ends with empty mean_platelet, platelet_order_n 0 and
+        # Every data row has an empty mean_platelet, platelet_order_n 0 and
         # an empty platelet range.
-        for line in csv_out.splitlines()[1:]:
-            assert line.endswith(",,0,,")
+        header, *rows = list(csv.reader(io.StringIO(csv_out)))
+        platelet = [
+            header.index(c)
+            for c in (
+                "mean_platelet_k_ul",
+                "platelet_order_n",
+                "platelet_min_k_ul",
+                "platelet_max_k_ul",
+            )
+        ]
+        for row in rows:
+            assert [row[i] for i in platelet] == ["", "0", "", ""]
 
     def test_html_renders_platelet_mean_with_n(self, tmp_path: Path) -> None:
         verdicts, reqno_to_doctor, registry, report_rows = _mixed_component_scenario()

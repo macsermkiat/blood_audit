@@ -15,8 +15,16 @@ the doctor of its ``linked_reqno``. It replaces the scratch glue used for the
     BBA_PILOT_WORK_DIR=/tmp/bba_hemato python scripts/pilot/rank_merged.py red_cell
     BBA_PILOT_WORK_DIR=/tmp/bba_hemato python scripts/pilot/rank_merged.py platelet
 
-Outputs ``<work>/<component>_doctor_ranking.csv``,
+Outputs ``<work>/<component>_doctor_list.csv`` (every ordering doctor,
+unranked; see :mod:`bba.attribution.doctor_list`),
 ``<component>_department_ranking.csv`` and ``<component>_doctor_rankings.html``.
+
+``BBA_UNIT_LABELS_CSV`` optionally names an owner-written CSV (columns
+``unit,label``) that labels requesting-unit codes on the HTML page, e.g.
+``6705201,SICU``; the export carries no location-name table.
+``BBA_OWNER_LABELS_CSV`` optionally names the owner's per-event labels
+(columns ``audit_id,owner_label``); the doctor list counts how many of each
+doctor's inappropriate events the owner reviewed and confirmed.
 """
 
 from __future__ import annotations
@@ -25,17 +33,22 @@ import csv
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import cast
 
 from bba.attribution import (
     EventVerdict,
+    build_doctor_list,
     build_rankings,
     load_dct_registry,
     load_order_labs,
     load_reqno_to_doctor,
+    write_doctor_list_csv,
     write_ranking_csv,
     write_rankings_html,
 )
+from bba.attribution.models import LinkageRule
 
 WORK = Path(os.environ.get("BBA_PILOT_WORK_DIR", "/tmp/bba_mini"))
 _BLOODBANK = Path(__file__).resolve().parents[2].parent / "Bloodbank" / "data"
@@ -44,10 +57,27 @@ BDVST_CSV = Path(
     os.environ.get("BBA_BDVST_CSV", str(_BLOODBANK / "encrypted" / "BDVST.csv"))
 )
 DCT_CSV = Path(os.environ.get("BBA_DCT_CSV", str(_BLOODBANK / "raw" / "DCT.csv")))
+UNIT_LABELS_CSV = os.environ.get("BBA_UNIT_LABELS_CSV", "")
+OWNER_LABELS_CSV = os.environ.get("BBA_OWNER_LABELS_CSV", "")
 COMPONENTS = ("red_cell", "platelet")
 # Deterministic verdicts the LLM leg is dispatched from; every other verdict is
 # a deterministic terminal.
 ROUTED_TO_LLM = frozenset({"NEEDS_REVIEW", "POTENTIALLY_INAPPROPRIATE"})
+INAPPROPRIATE = frozenset({"INAPPROPRIATE", "PREOP_OVER_RESERVATION"})
+# Event-level columns the ranking needs beyond the verdict: the requesting
+# unit (added in #289) and how the event found its credited order.
+_EVENT_COLUMNS = ("linked_order_rfrlct", "linkage_rule")
+OWNER_LABEL_VALUES = frozenset(
+    {
+        "APPROPRIATE",
+        "INAPPROPRIATE",
+        "PREOP_OVER_RESERVATION",
+        "NEEDS_REVIEW",
+        "INSUFFICIENT_EVIDENCE",
+        "RETURNED_NOT_TRANSFUSED",
+        "PERIOP_TRANSFUSION_EXEMPT",
+    }
+)
 
 
 def _report_rows_by_audit_id(path: Path) -> dict[str, dict[str, str]]:
@@ -55,7 +85,20 @@ def _report_rows_by_audit_id(path: Path) -> dict[str, dict[str, str]]:
     event's verdict overwrite another's, so it fails loud."""
     rows: dict[str, dict[str, str]] = {}
     with path.open(encoding="utf-8") as f:
-        for row in csv.DictReader(f):
+        reader = csv.DictReader(f)
+        fields = set(reader.fieldnames or ())
+        if "audit_id" not in fields:
+            raise ValueError(
+                f"{path} has no audit_id column (a REQNO-level report from "
+                "before issue events?); re-run run_pipeline.py"
+            )
+        missing = [c for c in _EVENT_COLUMNS if c not in fields]
+        if missing:
+            raise ValueError(
+                f"{path} has no {missing} column(s) (a report from before "
+                "#289); re-run run_pipeline.py"
+            )
+        for row in reader:
             audit_id = (row.get("audit_id") or "").strip()
             if not audit_id:
                 raise ValueError(
@@ -66,6 +109,44 @@ def _report_rows_by_audit_id(path: Path) -> dict[str, dict[str, str]]:
                 raise ValueError(f"{path} holds audit_id {audit_id} twice")
             rows[audit_id] = row
     return rows
+
+
+def load_unit_labels(path: Path) -> dict[str, str]:
+    """Owner-written ``unit,label`` CSV; a unit listed twice fails loud."""
+    labels: dict[str, str] = {}
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not {"unit", "label"} <= set(reader.fieldnames or ()):
+            raise ValueError(f"{path} needs columns unit,label")
+        for row in reader:
+            unit = (row["unit"] or "").strip()
+            if not unit:
+                raise ValueError(f"{path} has a row without a unit code")
+            if unit in labels:
+                raise ValueError(f"{path} lists unit {unit} twice")
+            labels[unit] = row["label"].strip()
+    return labels
+
+
+def load_owner_labels(path: Path) -> dict[str, str]:
+    """audit_id -> the owner's verdict. A repeated audit_id or an unknown
+    label fails loud: a typo would silently count as unconfirmed."""
+    labels: dict[str, str] = {}
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not {"audit_id", "owner_label"} <= set(reader.fieldnames or ()):
+            raise ValueError(f"{path} needs columns audit_id,owner_label")
+        for line, row in enumerate(reader, start=2):
+            audit_id = (row["audit_id"] or "").strip()
+            label = (row["owner_label"] or "").strip()
+            if not audit_id:
+                raise ValueError(f"{path} line {line}: no audit_id")
+            if label not in OWNER_LABEL_VALUES:
+                raise ValueError(f"{path} line {line}: unknown owner_label {label!r}")
+            if audit_id in labels:
+                raise ValueError(f"{path} line {line}: audit_id labelled twice")
+            labels[audit_id] = label
+    return labels
 
 
 def _llm_finals(path: Path) -> dict[str, str]:
@@ -105,20 +186,45 @@ def merged_verdicts(work: Path, component: str) -> tuple[EventVerdict, ...]:
         # exemption, MSBOS over-reservation) stands even if a stale LLM row
         # exists for the same event.
         replaceable = row["classification"] in ROUTED_TO_LLM
+        model_decided = replaceable and audit_id in llm
         out.append(
             EventVerdict(
                 audit_id=audit_id,
                 reqno=row["reqno"],
                 linked_reqno=row["linked_reqno"],
                 component=row_component,
-                verdict=(
-                    llm[audit_id]
-                    if replaceable and audit_id in llm
-                    else row["classification"]
-                ),
+                verdict=llm[audit_id] if model_decided else row["classification"],
+                model_decided=model_decided,
+                requesting_unit=row["linked_order_rfrlct"].strip(),
+                # pydantic rejects a value outside LinkageRule at construction.
+                linkage_rule=cast(LinkageRule, row["linkage_rule"].strip()),
             )
         )
     return tuple(out)
+
+
+def _model_decided_sentence(verdicts: tuple[EventVerdict, ...]) -> str:
+    """How many inappropriate verdicts the LLM leg decided. It is true of
+    every department alike, so it belongs on the page, not in a column."""
+    flagged = [v for v in verdicts if v.verdict in INAPPROPRIATE]
+    model = sum(v.model_decided for v in flagged)
+    return (
+        f"{model} of {len(flagged)} inappropriate verdicts are the LLM leg's "
+        "judgement on events the rules could not settle; the other "
+        f"{len(flagged) - model} were decided by the rules alone"
+    )
+
+
+def _owner_label_note(
+    owner_labels: Mapping[str, str] | None, verdicts: tuple[EventVerdict, ...]
+) -> str:
+    """Whether owner labels were supplied and how many match. On the page,
+    because a file keyed by the wrong id would otherwise read as a review
+    that found nothing."""
+    if owner_labels is None:
+        return "owner labels: not supplied"
+    matched = len(set(owner_labels) & {v.audit_id for v in verdicts})
+    return f"owner labels: {len(owner_labels)} in file, {matched} match these events"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -135,14 +241,30 @@ def main(argv: list[str] | None = None) -> int:
     if not verdicts:
         print(f"no {component} events in {WORK / 'report.csv'}", file=sys.stderr)
         return 1
+    # Both optional label files are checked before the first write, so a
+    # rejected file cannot leave new CSVs beside last run's page.
+    unit_labels = load_unit_labels(Path(UNIT_LABELS_CSV)) if UNIT_LABELS_CSV else None
+    owner_labels = (
+        load_owner_labels(Path(OWNER_LABELS_CSV)) if OWNER_LABELS_CSV else None
+    )
+    reqno_to_doctor = load_reqno_to_doctor(BDVST_CSV)
+    dct_registry = load_dct_registry(DCT_CSV)
+    order_labs = load_order_labs(WORK / "report.csv")
     result = build_rankings(
         verdicts=verdicts,
-        reqno_to_doctor=load_reqno_to_doctor(BDVST_CSV),
-        dct_registry=load_dct_registry(DCT_CSV),
-        order_labs=load_order_labs(WORK / "report.csv"),
+        reqno_to_doctor=reqno_to_doctor,
+        dct_registry=dct_registry,
+        order_labs=order_labs,
     )
-    doctor_csv = write_ranking_csv(
-        result.doctors.rows, WORK / f"{component}_doctor_ranking.csv"
+    doctor_list = build_doctor_list(
+        verdicts,
+        reqno_to_doctor,
+        dct_registry,
+        order_labs=order_labs,
+        owner_labels=owner_labels,
+    )
+    doctor_csv = write_doctor_list_csv(
+        doctor_list, WORK / f"{component}_doctor_list.csv"
     )
     dept_csv = write_ranking_csv(
         result.departments.rows, WORK / f"{component}_department_ranking.csv"
@@ -153,8 +275,13 @@ def main(argv: list[str] | None = None) -> int:
         verdict_source_label=(
             f"{result.totals.total} scored {component} issue events; deterministic "
             "verdicts with the LLM leg's final verdict where it ran; each event "
-            "credited to the doctor of its linked order"
+            "credited to the doctor of its linked order; "
+            f"{_model_decided_sentence(verdicts)}; "
+            f"{_owner_label_note(owner_labels, verdicts)}"
         ),
+        title="Blood-order appropriateness: ordering doctors and departments",
+        unit_labels=unit_labels,
+        doctor_list=doctor_list,
     )
     t = result.totals
     print(
@@ -164,7 +291,19 @@ def main(argv: list[str] | None = None) -> int:
         f"unresolved {t.unresolved}); returned {t.returned_not_transfused}, "
         f"periop exempt {t.periop_transfusion_exempt}"
     )
+    if owner_labels is not None:
+        matched = len(set(owner_labels) & {v.audit_id for v in verdicts})
+        print(
+            f"  owner labels: {len(owner_labels)} in file, {matched} match {component} events here"
+        )
     print(f"  {doctor_csv}\n  {dept_csv}\n  {html}")
+    stale = WORK / f"{component}_doctor_ranking.csv"
+    if stale.exists():
+        print(
+            f"stale: {stale} was written by an older version of this script "
+            f"and is not current; {doctor_csv.name} replaces it. Delete it.",
+            file=sys.stderr,
+        )
     return 0
 
 

@@ -10,7 +10,13 @@ swaps in full-cohort pipeline verdicts without touching anything else.
 
 from __future__ import annotations
 
+from bba.attribution.bucket_context import (
+    GroupBucketContext,
+    aggregate_department_bucket_context,
+)
 from bba.attribution.dct_registry import load_dct_registry
+from bba.attribution.doctor_list import DoctorListRow, build_doctor_list
+from bba.attribution.doctor_list_outputs import write_doctor_list_csv
 from bba.attribution.lab_stats import (
     GroupLabStats,
     OrderLabValue,
@@ -78,8 +84,10 @@ __all__ = [
     "DEFAULT_MIN_ORDERS",
     "DEFAULT_TOP_N",
     "Dimension",
+    "DoctorListRow",
     "DoctorRecord",
     "EventVerdict",
+    "GroupBucketContext",
     "GroupLabStats",
     "HUMAN_LABEL_TO_CLASSIFICATION",
     "OrderLabValue",
@@ -94,11 +102,13 @@ __all__ = [
     "VerdictProjector",
     "VerdictReconciliation",
     "VerdictSource",
+    "aggregate_department_bucket_context",
     "aggregate_department_lab_stats",
     "aggregate_doctor_lab_stats",
     "attributed_department",
     "attributed_doctor",
     "build_department_scorecards",
+    "build_doctor_list",
     "build_doctor_scorecards",
     "build_rankings",
     "human_label_verdict_source",
@@ -115,6 +125,7 @@ __all__ = [
     "rank_top_n",
     "reconcile_verdict_sources",
     "strict_verdict_projector",
+    "write_doctor_list_csv",
     "write_ranking_csv",
     "write_rankings_html",
 ]

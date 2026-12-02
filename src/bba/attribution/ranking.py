@@ -16,9 +16,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol, TypeVar
 
+from bba.attribution.bucket_context import GroupBucketContext
 from bba.attribution.lab_stats import GroupLabStats
 from bba.attribution.models import Bucket, RankedRow
 from bba.dashboard.models import PhysicianScorecard, WardScorecard
+from bba.eval_harness.intervals import wilson_ci
 
 
 DEFAULT_TOP_N = 10
@@ -61,6 +63,16 @@ def _rate(numerator: int, denominator: int) -> float:
     return numerator / denominator
 
 
+def _rate_interval(
+    numerator: int, denominator: int
+) -> tuple[float | None, float | None]:
+    """Wilson 95% interval of the bucket rate; no interval on zero events."""
+    if denominator == 0:
+        return None, None
+    ci = wilson_ci(numerator, denominator)
+    return ci.lower, ci.upper
+
+
 def rank_top_n(
     scorecards: Sequence[_S],
     bucket: Bucket,
@@ -70,6 +82,7 @@ def rank_top_n(
     n: int = DEFAULT_TOP_N,
     min_orders: int = DEFAULT_MIN_ORDERS,
     group_stats: Mapping[str, GroupLabStats] | None = None,
+    bucket_context: Mapping[str, GroupBucketContext] | None = None,
 ) -> tuple[RankedRow, ...]:
     """Rank ``scorecards`` by ``bucket`` and return the top ``n`` rows.
 
@@ -110,6 +123,12 @@ def rank_top_n(
     for rank, card in enumerate((qualified + unqualified)[:n], start=1):
         count = _bucket_count(card, bucket)
         stats = group_stats.get(group_id(card)) if group_stats is not None else None
+        context = (
+            bucket_context.get(group_id(card), GroupBucketContext())
+            if bucket_context is not None
+            else GroupBucketContext()
+        )
+        ci_low, ci_high = _rate_interval(count, card.total_orders)
         rows.append(
             RankedRow(
                 rank=rank,
@@ -134,6 +153,12 @@ def rank_top_n(
                 hb_max=stats.hb_max if stats is not None else None,
                 platelet_min=stats.platelet_min if stats is not None else None,
                 platelet_max=stats.platelet_max if stats is not None else None,
+                bucket_rate_ci_low=ci_low,
+                bucket_rate_ci_high=ci_high,
+                bucket_top_unit=context.top_unit,
+                bucket_top_unit_count=context.top_unit_count,
+                bucket_other_unit_events=context.other_unit_events,
+                bucket_other_unit_count=context.other_unit_count,
             )
         )
     return tuple(rows)
@@ -166,6 +191,7 @@ def rank_department_scorecards(
     n: int = DEFAULT_TOP_N,
     min_orders: int = DEFAULT_MIN_ORDERS,
     group_stats: Mapping[str, GroupLabStats] | None = None,
+    bucket_context: Mapping[str, GroupBucketContext] | None = None,
 ) -> tuple[RankedRow, ...]:
     """Department-dimension convenience wrapper over :func:`rank_top_n`."""
     return rank_top_n(
@@ -176,4 +202,5 @@ def rank_department_scorecards(
         n=n,
         min_orders=min_orders,
         group_stats=group_stats,
+        bucket_context=bucket_context,
     )

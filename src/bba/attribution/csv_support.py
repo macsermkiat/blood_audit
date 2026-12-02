@@ -1,4 +1,4 @@
-"""Shared CSV-loading guard for the attribution loaders.
+"""Shared CSV helpers for the attribution loaders and writers.
 
 Both raw inputs (``DCT.csv``, ``BDVST.csv``) are wide hospital exports;
 the loaders read only the columns they need via ``csv.DictReader`` and
@@ -29,3 +29,21 @@ def require_columns(
             f"expected at least {list(required)} in the header "
             f"(got {sorted(present)})"
         )
+
+
+def format_cell(value: object) -> str:
+    """Render one CSV cell, mirroring the report CSV writer's float and
+    bool conventions (``0.5`` not ``0.500000``; lowercase bools). A
+    ``None`` renders as an empty cell, not the literal ``"None"``."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        formatted = f"{value:.6f}"
+        if "." in formatted:
+            formatted = formatted.rstrip("0")
+            if formatted.endswith("."):
+                formatted += "0"
+        return formatted
+    return str(value)
