@@ -82,9 +82,6 @@ class DoctorListRow(BaseModel):
     main_unit_count: int = Field(ge=0)
     later_issued_scored: int = Field(ge=0)
     later_issued_inappropriate: int = Field(ge=0)
-    owner_reviewed: int | None = Field(default=None, ge=0)
-    """``None`` when no owner label file was supplied."""
-    owner_confirmed: int | None = Field(default=None, ge=0)
     lab: GroupLabStats = GroupLabStats()
 
     @property
@@ -144,16 +141,10 @@ def _row(
     everyone: _UnitTally,
     record: DoctorRecord | None,
     lab: GroupLabStats,
-    owner_labels: Mapping[str, str] | None,
 ) -> DoctorListRow:
     placed = [e for e in events if _placed_by_doctor(e)]
     later = [e for e in events if not _placed_by_doctor(e)]
     flagged = [e for e in placed if e.verdict in INAPPROPRIATE]
-    reviewed = (
-        None
-        if owner_labels is None
-        else [owner_labels[e.audit_id] for e in flagged if e.audit_id in owner_labels]
-    )
     n, k = len(placed), len(flagged)
     expected, no_peer = (
         (None, 0)
@@ -181,10 +172,6 @@ def _row(
         main_unit_count=unit_count,
         later_issued_scored=len(later),
         later_issued_inappropriate=sum(e.verdict in INAPPROPRIATE for e in later),
-        owner_reviewed=None if reviewed is None else len(reviewed),
-        owner_confirmed=None
-        if reviewed is None
-        else sum(label in INAPPROPRIATE for label in reviewed),
         lab=lab,
     )
 
@@ -195,18 +182,14 @@ def build_doctor_list(
     dct_registry: Mapping[str, DoctorRecord],
     *,
     order_labs: Mapping[str, OrderLabValue] | None = None,
-    owner_labels: Mapping[str, str] | None = None,
 ) -> tuple[DoctorListRow, ...]:
     """Every doctor with a scored event, most excess inappropriate events first.
 
-    ``owner_labels`` maps audit_id to a clinician's verdict; the row counts
-    how many of the doctor's inappropriate events carry one and how many the
-    clinician also called inappropriate (``None`` leaves both empty). Rows
-    with no comparison (empty ``expected``) come last. Ties break by
+    Rows with no comparison (empty ``expected``) come last. Ties break by
     inappropriate count, then scored count (both descending), then doctor
-    code. Fails loud on a
-    repeated event, a verdict outside the scorecard vocabulary, or a lab
-    source missing a scorable event, like :func:`build_rankings`.
+    code. Fails loud on a repeated event, a verdict outside the scorecard
+    vocabulary, or a lab source missing a scorable event, like
+    :func:`build_rankings`.
     """
     _require_unique_audit_ids(verdicts)
     unknown = Counter(e.verdict for e in verdicts if e.verdict not in KNOWN_VERDICTS)
@@ -246,7 +229,6 @@ def build_doctor_list(
             everyone,
             dct_registry.get(doctor),
             lab.get(doctor, GroupLabStats()),
-            owner_labels,
         )
         for doctor, events in by_doctor.items()
     ]

@@ -22,11 +22,30 @@ from pathlib import Path
 
 from bba.attribution.csv_support import format_cell as _format_cell
 from bba.attribution.doctor_list import DoctorListRow
-from bba.attribution.doctor_list_outputs import (
-    DOCTOR_LIST_CAVEAT,
-    render_doctor_list_table,
-)
+from bba.attribution.doctor_list_outputs import render_doctor_list_table
 from bba.attribution.models import RankedRow, RankingResult, RankingTable
+from bba.attribution.page_text import (
+    DOCTOR_LIST_NOTES,
+    DOCTOR_NOTES_HEADING,
+    DOCTORS_HEADING,
+    LANG_SCRIPT,
+    LANG_STYLE,
+    LANG_SWITCH,
+    NO,
+    NOTES_HEADING,
+    UNKNOWN_UNIT,
+    YES,
+    Bilingual,
+    bi,
+    group_headers,
+    notes_list,
+    page_notes,
+    plain,
+    top_departments_heading,
+    top_doctors_heading,
+    totals_line,
+    units_cell,
+)
 from bba.feature_flags import RETURNS_LEDGER_ENABLED
 from bba.report_generator.csv_writer import CSV_ENCODING, CSV_NEWLINE
 
@@ -168,50 +187,37 @@ def _format_units(row: RankedRow, unit_labels: Mapping[str, str]) -> str:
     supplied one, and the remainder always shown."""
     if row.bucket_top_unit_count == 0:
         return "&mdash;"
-    code = row.bucket_top_unit or "unknown"
-    label = unit_labels.get(row.bucket_top_unit, "")
-    name = html.escape(f"{code} {label}" if label else code)
-    if row.bucket_other_unit_count == 0:
-        return f"{name} {row.bucket_top_unit_count} (all)"
-    plural = "unit" if row.bucket_other_unit_count == 1 else "units"
-    return (
-        f"{name} {row.bucket_top_unit_count}; {row.bucket_other_unit_events} from "
-        f"{row.bucket_other_unit_count} other {plural}"
+    code = row.bucket_top_unit
+    label = unit_labels.get(code, "")
+    name: Bilingual | str = (
+        html.escape(f"{code} {label}" if label else code) if code else UNKNOWN_UNIT
+    )
+    return bi(
+        units_cell(
+            name,
+            row.bucket_top_unit_count,
+            row.bucket_other_unit_events,
+            row.bucket_other_unit_count,
+        )
     )
 
 
 def _render_table(
     table: RankingTable, unit_labels: Mapping[str, str], *, show_units: bool
 ) -> str:
-    returns_header = (
-        '<th class="num">Returned, not transfused</th>'
-        '<th class="num">Peri-op transfusion (exempt)</th>'
-        if RETURNS_LEDGER_ENABLED
-        else ""
-    )
-    units_header = (
-        f"<th>Requesting units ({html.escape(table.bucket)} events)</th>"
-        if show_units
-        else ""
-    )
-    header_cells = (
-        '<th>Rank</th><th>Code</th><th>Name</th><th class="num">Events (N)</th>'
-        '<th class="num">Appropriate</th><th class="num">Inappropriate</th>'
-        '<th class="num">Unresolved</th>'
-        f"{returns_header}"
-        f'<th class="num">{html.escape(table.bucket)} rate</th>'
-        '<th class="num">95% range</th>'
-        f"{units_header}"
-        f"<th>N &ge; {table.min_orders}</th>"
-        '<th class="num">Mean Hb (g/dL)</th>'
-        '<th class="num">Hb range (g/dL)</th>'
-        '<th class="num">Mean platelet (&times;10&sup3;/&micro;L)</th>'
-        '<th class="num">Platelet range (&times;10&sup3;/&micro;L)</th>'
+    header_cells = "".join(
+        f'<th class="num">{bi(text)}</th>' if numeric else f"<th>{bi(text)}</th>"
+        for text, numeric in group_headers(
+            html.escape(table.bucket),
+            table.min_orders,
+            returns=RETURNS_LEDGER_ENABLED,
+            show_units=show_units,
+        )
     )
     body_rows: list[str] = []
     for row in table.rows:
         css_class = "" if row.meets_min_orders else ' class="below-threshold"'
-        threshold_mark = "yes" if row.meets_min_orders else "no"
+        threshold_mark = bi(YES if row.meets_min_orders else NO)
         returns_cell = (
             f'<td class="num">{row.returned_not_transfused_count}</td>'
             f'<td class="num">{row.periop_transfusion_exempt_count}</td>'
@@ -254,94 +260,75 @@ def _has_units(result: RankingResult) -> bool:
     )
 
 
+def _escaped(text: Bilingual | str) -> Bilingual:
+    if isinstance(text, str):
+        return Bilingual(html.escape(text), html.escape(text))
+    return Bilingual(html.escape(text.en), html.escape(text.th))
+
+
 def write_rankings_html(
     result: RankingResult,
     path: Path,
     *,
-    verdict_source_label: str,
-    title: str = "Blood-order appropriateness — top ordering doctors and departments",
+    verdict_source_label: Bilingual | str,
+    title: Bilingual | str = Bilingual(
+        "Blood-order appropriateness: top ordering doctors and departments",
+        "ความเหมาะสมของการสั่งเลือด: แพทย์ผู้สั่งและแผนกอันดับต้น",
+    ),
     unit_labels: Mapping[str, str] | None = None,
     doctor_list: Sequence[DoctorListRow] | None = None,
 ) -> Path:
     """Write the doctor and department tables as one standalone HTML file.
 
-    The caveat block states the verdict source, the ranked bucket, and
-    the minimum-order threshold — the plan requires these visible in the
-    artifact so a 300-sample table cannot be over-read. With ``doctor_list``
-    the doctor section is the full, unranked doctor list (owner decision
-    2026-11-30) instead of the top-N doctor table.
+    The page holds English and Thai (:mod:`bba.attribution.page_text`) with a
+    button that switches between them. The notes state the verdict source,
+    the ranked bucket, and the minimum-order threshold, so a small table
+    cannot be over-read. A plain-string label or title shows unchanged in
+    both languages. With ``doctor_list`` the doctor section is the full,
+    unranked doctor list (owner decision 2026-11-30) instead of the top-N
+    doctor table.
     """
     totals = result.totals
     labels = unit_labels or {}
-    bucket = html.escape(result.doctors.bucket)
-    min_orders = result.doctors.min_orders
     show_units = _has_units(result)
-    units_note = (
-        "'Requesting units' names the requesting unit (BDVST.BDRFRLCT of the "
-        f"linked order) most of the department's {bucket} events came from, "
-        "then how many came from other units. "
-        if show_units
-        else ""
+    notes = page_notes(
+        source=_escaped(verdict_source_label),
+        bucket=html.escape(result.doctors.bucket),
+        min_orders=result.doctors.min_orders,
+        has_doctor_list=doctor_list is not None,
+        show_units=show_units,
     )
-    ranked = "The department table is" if doctor_list is not None else "Tables are"
-    omitted = "Departments" if doctor_list is not None else "Groups"
-    caveat = (
-        f"Verdict source: {html.escape(verdict_source_label)}. "
-        f"{ranked} ranked by {bucket} rate among groups with "
-        f"N &ge; {min_orders} scored issue events; groups below that threshold are "
-        "listed after the qualified rows, ranked by count, and shown "
-        "greyed — a rate computed on 1&ndash;4 events is not comparable. "
-        f"{omitted} with zero {bucket} events are omitted entirely. "
-        "Unresolved = needs-review + insufficient-evidence; cohort "
-        "totals below cover all groups, including omitted ones. "
-        "Mean Hb (g/dL) is the mean pre-transfusion haemoglobin over the "
-        "group's scorable red-cell issue events, and Mean platelet "
-        "(&times;10&sup3;/&micro;L) the mean pre-transfusion platelet count "
-        "over its scorable platelet events; n is how many of those events "
-        "carried a usable value, and a column shows &mdash; when none did. "
-        "The range columns give the lowest and highest value among those "
-        "same events. Each issue event is credited to the doctor of its "
-        "linked order. "
-        "The 95% range is the Wilson interval of each group's rate: it shows "
-        "the uncertainty around that rate and is not a test of the difference "
-        "between two groups. "
-        "It treats events as independent; several events from one patient "
-        "are linked, so the true range is wider. "
-        f"{units_note}"
-        "ICU and ward events are judged on the same criteria; "
-        "events exempted as peri-operative are not in N."
-    )
-    returns_total = (
-        f"; {totals.returned_not_transfused} returned/not-transfused excluded"
-        f"; {totals.periop_transfusion_exempt} peri-op-exempt excluded"
-        if RETURNS_LEDGER_ENABLED
-        else ""
-    )
-    totals_line = (
-        f"Cohort totals: {totals.total} scored events &mdash; "
-        f"{totals.appropriate} appropriate / "
-        f"{totals.inappropriate} inappropriate / "
-        f"{totals.unresolved} unresolved{returns_total}."
+    totals_text = totals_line(
+        total=totals.total,
+        appropriate=totals.appropriate,
+        inappropriate=totals.inappropriate,
+        unresolved=totals.unresolved,
+        returned=totals.returned_not_transfused if RETURNS_LEDGER_ENABLED else None,
+        periop=totals.periop_transfusion_exempt if RETURNS_LEDGER_ENABLED else None,
     )
     doctor_section = (
-        "<h2>Ordering doctors</h2>\n"
-        f'<p class="caveat">{html.escape(DOCTOR_LIST_CAVEAT)}</p>\n'
+        f"<h2>{bi(DOCTORS_HEADING)}</h2>\n"
+        f"{notes_list(DOCTOR_NOTES_HEADING, DOCTOR_LIST_NOTES)}\n"
         f"{render_doctor_list_table(doctor_list, labels)}\n"
         if doctor_list is not None
-        else f"<h2>Top {result.doctors.n} ordering doctors</h2>\n"
+        else f"<h2>{bi(top_doctors_heading(result.doctors.n))}</h2>\n"
         f"{_render_table(result.doctors, labels, show_units=False)}\n"
     )
+    heading = _escaped(title)
     document = (
         "<!DOCTYPE html>\n"
-        '<html lang="th">\n<head>\n<meta charset="utf-8">\n'
-        f"<title>{html.escape(title)}</title>\n"
-        f"<style>{_STYLE}</style>\n</head>\n<body>\n"
-        f"<h1>{html.escape(title)}</h1>\n"
-        f'<p class="caveat">{caveat}</p>\n'
-        f'<p class="totals">{totals_line}</p>\n'
+        '<html lang="en" data-lang="en">\n<head>\n<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{plain(heading)}</title>\n"
+        f"<style>{_STYLE}{LANG_STYLE}</style>\n</head>\n<body>\n"
+        f"{LANG_SWITCH}\n"
+        f"<h1>{bi(heading)}</h1>\n"
+        f"{notes_list(NOTES_HEADING, notes)}\n"
+        f'<p class="totals">{bi(totals_text)}</p>\n'
         f"{doctor_section}"
-        f"<h2>Top {result.departments.n} departments</h2>\n"
+        f"<h2>{bi(top_departments_heading(result.departments.n))}</h2>\n"
         f"{_render_table(result.departments, labels, show_units=show_units)}\n"
+        f"{LANG_SCRIPT}\n"
         "</body>\n</html>\n"
     )
     path.write_text(document, encoding="utf-8")
